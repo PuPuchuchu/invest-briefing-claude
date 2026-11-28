@@ -8,11 +8,15 @@ history module. Only us-gaap:EarningsPerShareDiluted (unit USD/shares,
 forms 10-Q / 10-K and their amendments) and dei:EntityCommonStockShares-
 Outstanding are read. Values are parsed as Decimal; malformed values fail
 the whole ticker (EPS_SOURCE_MALFORMED). EPS reported under any unit other
-than USD/shares fails closed (EPS_UNIT_MISMATCH).
+than USD/shares fails closed (EPS_UNIT_MISMATCH). The file is accepted
+only when its CompanyFacts `cik` equals the CIK that
+data/reference/security_identity.csv assigns to the ticker
+(EPS_SOURCE_IDENTITY_MISMATCH otherwise, including unknown tickers).
 """
 
 from __future__ import annotations
 
+import csv
 import json
 from datetime import date
 from decimal import Decimal
@@ -24,6 +28,7 @@ from src.price.valuation import EPS_CONCEPT_DILUTED, EPS_UNIT, EpsFact, SharesFa
 
 FORMS = frozenset({"10-Q", "10-K", "10-Q/A", "10-K/A"})
 CACHE_FILENAME = "{ticker}_companyfacts.json"
+IDENTITY_CSV = Path(__file__).resolve().parents[2] / "data" / "reference" / "security_identity.csv"
 
 
 class EpsSourceError(Exception):
@@ -86,22 +91,51 @@ def parse_companyfacts(cf: object) -> tuple[list[EpsFact], list[SharesFact]]:
     sh = dei.get("EntityCommonStockSharesOutstanding") if isinstance(dei, dict) else None
     if isinstance(sh, dict) and isinstance(sh.get("units"), dict):
         rows = sh["units"].get("shares", [])
-        by_key: dict[tuple[date, date], set] = {}
         for r in rows if isinstance(rows, list) else []:
             if not isinstance(r, dict) or r.get("form") not in FORMS:
                 continue
             try:
-                k = (_date(r.get("end")), _date(r.get("filed")))
-                by_key.setdefault(k, set()).add(_dec(r.get("val")))
+                # every row is passed on; PIT filtering, amendment selection and
+                # conflict detection (e.g. multi-class values) happen in
+                # valuation.check_split_basis, never here
+                shares.append(SharesFact(_date(r.get("end")), _dec(r.get("val")),
+                                         _date(r.get("filed"))))
             except EpsSourceError:
                 continue                          # cover shares are optional evidence
-        for (as_of, filed), vals in by_key.items():
-            if len(vals) == 1:                    # multi-class (ambiguous) dates skipped
-                shares.append(SharesFact(as_of, next(iter(vals)), filed))
     return eps, shares
 
 
-def load_eps_source(raw_dir: Path, ticker: str) -> tuple[list[EpsFact], list[SharesFact]]:
+def load_ticker_ciks(path: Path = IDENTITY_CSV) -> dict[str, Optional[int]]:
+    """ticker -> CIK from the repository identity reference
+    (data/reference/security_identity.csv). A ticker listed with two
+    different CIKs maps to None (ambiguous -> identity check fails)."""
+    out: dict[str, Optional[int]] = {}
+    with Path(path).open(encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            t, c = (row.get("ticker") or "").strip().upper(), (row.get("cik") or "").strip()
+            if not t or not c.isdigit():
+                continue
+            cik = int(c)
+            out[t] = cik if out.get(t, cik) == cik else None
+    return out
+
+
+def _check_identity(cf: object, expected_cik: Optional[int]) -> None:
+    if expected_cik is None or not isinstance(cf, dict):
+        raise EpsSourceError(Reason.EPS_SOURCE_IDENTITY_MISMATCH)
+    got = cf.get("cik")
+    if isinstance(got, bool):
+        raise EpsSourceError(Reason.EPS_SOURCE_IDENTITY_MISMATCH)
+    if isinstance(got, str) and got.strip().isdigit():
+        got = int(got)
+    if not isinstance(got, int) or got != expected_cik:
+        raise EpsSourceError(Reason.EPS_SOURCE_IDENTITY_MISMATCH)
+
+
+def load_eps_source(raw_dir: Path, ticker: str, expected_cik: Optional[int]
+                    ) -> tuple[list[EpsFact], list[SharesFact]]:
+    """Cache file for `ticker`, accepted only if its CompanyFacts `cik`
+    equals the CIK the identity reference assigns to `ticker`."""
     path = Path(raw_dir) / CACHE_FILENAME.format(ticker=ticker)
     if not path.is_file():
         raise EpsSourceError(Reason.EPS_SOURCE_MISSING)
@@ -110,4 +144,5 @@ def load_eps_source(raw_dir: Path, ticker: str) -> tuple[list[EpsFact], list[Sha
             cf = json.load(f, parse_float=Decimal)
     except (OSError, ValueError):
         raise EpsSourceError(Reason.EPS_SOURCE_MALFORMED) from None
+    _check_identity(cf, expected_cik)
     return parse_companyfacts(cf)

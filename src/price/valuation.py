@@ -299,11 +299,14 @@ def compute_pe_ttm(*, prices: Sequence[ClassPriceInput],
 # value used must be on the post-split basis of every split executed after
 # it was filed. Evidence = provider split events (they define the PRICE
 # basis) plus SEC cover-page shares outstanding (SEC-internal check):
-#   * split evidence for the interval not verified -> EPS_SPLIT_BASIS_UNVERIFIED
-#   * a split executed after an EPS value's filing -> EPS_SPLIT_BASIS_UNRESTATED
-#   * SEC shares jump >= 1.5x (or <= 1/1.5x) between filings with no split
-#     event in between -> EPS_SPLIT_BASIS_MISMATCH
+#   * provider events not known complete over the interval -> UNVERIFIED
+#   * a provider split executed on/after an EPS filing date -> UNRESTATED
+#   * SEC cover shares (vs. other SEC cover shares only) change >= 1.5x
+#     after an EPS filing -> MISMATCH / UNVERIFIED (see check_split_basis)
 #   * SEC shares not available -> limitation SEC_SPLIT_EVIDENCE_UNAVAILABLE
+# Output policy (option C): EPS_TTM / EPS_FY are emitted with status,
+# reasons and provenance only -- never the numeric EPS (PE x EPS would
+# reveal the raw close).
 # No manual split-ratio adjustment is ever applied.
 # ===========================================================================
 
@@ -313,6 +316,7 @@ FY_DAYS = (350, 380)
 SPLIT_SHARE_JUMP = Decimal("1.5")
 METRIC_PE_TTM, METRIC_PE_FY = "PE_TTM", "PE_FY"
 METRIC_EPS_TTM, METRIC_EPS_FY = "EPS_TTM", "EPS_FY"
+EPS_STATE_WITHHELD = "VALUE_WITHHELD"
 _FY_FORMS = frozenset({"10-K", "10-K/A"})
 
 
@@ -492,31 +496,83 @@ def _fy_matches_quarters(fy: EpsFact, quarters) -> bool:
     return QUARTER_DAYS[0] <= q4_days <= QUARTER_DAYS[1]
 
 
+def _sec_share_points(sec_shares: Sequence[SharesFact], session: date):
+    """PIT-filter and deduplicate SEC cover-page shares.
+
+    Kept: filed < session, as_of <= session, as_of <= filed, positive finite.
+    Per as_of the latest filing strictly before the session wins (amendments);
+    disagreeing values at that latest filing date are returned as conflicts,
+    never resolved arbitrarily. Returns (points sorted by as_of, conflict as_of set).
+    """
+    by: dict[date, list[SharesFact]] = {}
+    for x in sec_shares:
+        if not (x.filed < session and x.as_of <= session and x.as_of <= x.filed):
+            continue
+        if isinstance(x.value, bool) or not isinstance(x.value, Decimal) \
+                or not x.value.is_finite() or x.value <= 0:
+            continue
+        by.setdefault(x.as_of, []).append(x)
+    points, conflicts = [], set()
+    for as_of, xs in by.items():
+        last = max(x.filed for x in xs)
+        vals = {x.value for x in xs if x.filed == last}
+        if len(vals) > 1:
+            conflicts.add(as_of)
+        else:
+            points.append((as_of, next(iter(vals))))
+    points.sort()
+    return points, conflicts
+
+
 def check_split_basis(used: Sequence[EpsFact], session: date,
                       evidence: Optional[SplitBasisEvidence],
                       sec_shares: Sequence[SharesFact]) -> tuple[Optional[str], tuple[str, ...]]:
-    """(blocking reason or None, non-blocking limitations)."""
+    """(blocking reason or None, non-blocking limitations).
+
+    Date-only semantics: intraday order is unknown, so a split executed ON an
+    EPS filing date is treated as possibly after it (fail closed).
+
+    1. PRICE basis (provider events define today's raw-price basis): events
+       must be known complete over (verified_from, verified_to] covering
+       [earliest EPS filing, session] -- verified_from must be strictly
+       before the earliest filing. Otherwise EPS_SPLIT_BASIS_UNVERIFIED.
+       Any event with execution_date >= an EPS filing date (and <= session)
+       -> EPS_SPLIT_BASIS_UNRESTATED.
+    2. SEC-internal evidence only (cover-page shares vs. other cover-page
+       shares; the absence of a provider event is never used): a >= 1.5x
+       change between consecutive as_of points after the earliest filing
+       means the share basis changed in (a, b]. An EPS value filed on or
+       before a -> EPS_SPLIT_BASIS_MISMATCH (filed before an SEC-evidenced
+       basis change); filed in (a, b] -> EPS_SPLIT_BASIS_UNVERIFIED.
+       Conflicting values for a relevant as_of -> EPS_SPLIT_BASIS_UNVERIFIED.
+       No usable SEC points -> limitation SEC_SPLIT_EVIDENCE_UNAVAILABLE.
+    """
     if not used:
         return None, ()
     earliest = min(f.filed for f in used)
     if evidence is None or evidence.verified_from is None or evidence.verified_to is None \
-            or evidence.verified_from > earliest or evidence.verified_to < session:
+            or not evidence.verified_from < earliest or evidence.verified_to < session:
         return Reason.EPS_SPLIT_BASIS_UNVERIFIED, ()
-    events = [d for d in evidence.execution_dates if earliest < d <= session]
-    for d in events:
-        if any(f.filed < d for f in used):
+    for d in evidence.execution_dates:
+        if d <= session and any(d >= f.filed for f in used):
             return Reason.EPS_SPLIT_BASIS_UNRESTATED, ()
-    shares = sorted((s for s in sec_shares if s.filed < session and s.value > 0),
-                    key=lambda s: (s.as_of, s.filed))
-    if len(shares) < 2:
+
+    points, conflicts = _sec_share_points(sec_shares, session)
+    before = [p for p in points if p[0] <= earliest]
+    relevant = ([before[-1]] if before else []) + [p for p in points if p[0] > earliest]
+    if any(c > (before[-1][0] if before else date.min) for c in conflicts):
+        return Reason.EPS_SPLIT_BASIS_UNVERIFIED, (Reason.SEC_SHARES_EVIDENCE_CONFLICT,)
+    if len(relevant) < 2:
         return None, (Reason.SEC_SPLIT_EVIDENCE_UNAVAILABLE,)
-    for a, b in zip(shares, shares[1:]):
-        if b.as_of <= earliest:
+    for (a_day, a_val), (b_day, b_val) in zip(relevant, relevant[1:]):
+        ratio = b_val / a_val
+        if not (ratio >= SPLIT_SHARE_JUMP or ratio <= 1 / SPLIT_SHARE_JUMP):
             continue
-        ratio = b.value / a.value
-        if ratio >= SPLIT_SHARE_JUMP or ratio <= 1 / SPLIT_SHARE_JUMP:
-            if not any(a.as_of < d <= b.as_of for d in evidence.execution_dates):
+        for f in used:
+            if f.filed <= a_day:
                 return Reason.EPS_SPLIT_BASIS_MISMATCH, ()
+            if f.filed <= b_day:
+                return Reason.EPS_SPLIT_BASIS_UNVERIFIED, ()
     return None, ()
 
 
@@ -563,8 +619,13 @@ def compute_pe_eps(*, raw_close: Optional[Decimal], raw_status: RawPriceStatus,
             out[pe_name] = MetricResult(pe_name, CalcStatus.INVALID, reasons=(blocking,),
                                         evidence=ev)
             continue
-        out[eps_name] = MetricResult(eps_name, CalcStatus.OK, sel.value,
-                                     Interpretability.MEANINGFUL, notes, evidence=ev)
+        # option C: the EPS was selected and validated (calc OK) but its
+        # numeric value is withheld from every output; it is used only below
+        out[eps_name] = MetricResult(eps_name, CalcStatus.OK, None,
+                                     (Interpretability.MEANINGFUL if sel.value > 0
+                                      else Interpretability.NOT_MEANINGFUL),
+                                     (Reason.EPS_VALUE_WITHHELD,) + notes,
+                                     state=EPS_STATE_WITHHELD, evidence=ev)
         if raw_status is not RawPriceStatus.OK or raw_close is None or raw_close <= 0:
             out[pe_name] = MetricResult(pe_name, CalcStatus.MISSING,
                                         reasons=(Reason.RAW_PRICE_NOT_OK,), evidence=ev)

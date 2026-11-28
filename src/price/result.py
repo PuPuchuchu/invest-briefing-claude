@@ -50,9 +50,12 @@ ALLOWED_FACTS: dict[str, tuple[str, int]] = {
     # PE_FY = raw close / latest 10-K FY diluted EPS. Never reconstructed.
     "PE_TTM": ("RATIO", 2),
     "PE_FY": ("RATIO", 2),
+    # status / reasons / provenance only: numeric value never emitted
+    # (option C -- PE x EPS would reveal the raw close)
     "EPS_TTM": ("USD_PER_SHARE", 2),
     "EPS_FY": ("USD_PER_SHARE", 2),
 }
+VALUE_WITHHELD_FACTS = frozenset({"EPS_TTM", "EPS_FY"})
 ROUNDING_RULE = "ROUND_HALF_UP"
 
 STANDING_LIMITATIONS = (
@@ -100,7 +103,10 @@ def build_result(*, ticker: str, evaluation_date: date,
             raise ValueError(Reason.FACT_NOT_ALLOWED)
         unit, places = ALLOWED_FACTS[name]
         value = None
-        if m.calc_status is CalcStatus.OK and m.value is not None:
+        if name in VALUE_WITHHELD_FACTS:
+            if m.value is not None:
+                raise ValueError(Reason.EPS_VALUE_WITHHELD)   # fail loudly, never emit
+        elif m.calc_status is CalcStatus.OK and m.value is not None:
             value = _round(m.value, places)
         if m.calc_status is CalcStatus.INVALID:
             any_invalid = True

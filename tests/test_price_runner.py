@@ -286,7 +286,7 @@ def _eps_row(start, end, val, filed, form="10-Q"):
             "fp": "Q", "form": form, "filed": filed}
 
 
-GOOD_CF = {"facts": {"us-gaap": {"EarningsPerShareDiluted": {"units": {"USD/shares": [
+GOOD_CF = {"cik": 320193, "entityName": "Apple Inc.", "facts": {"us-gaap": {"EarningsPerShareDiluted": {"units": {"USD/shares": [
     _eps_row("2025-01-01", "2025-03-31", 0.9, "2025-04-30"),
     _eps_row("2025-04-01", "2025-06-30", 1.0, "2025-07-30"),
     _eps_row("2025-07-01", "2025-09-30", 1.0, "2025-10-30"),
@@ -304,7 +304,10 @@ def test_eps_path_per_ticker_isolation(monkeypatch, capsys, tmp_path):
     rc, out, doc = run(capsys, "--price-precision", "0.01", "--sec-raw-dir", str(tmp_path))
     aapl, msft = doc["results"]
     facts = {f["metric"]: f for f in aapl["facts"]}
-    assert facts["EPS_TTM"]["value"] == "5.00" and facts["EPS_FY"]["value"] == "4.00"
+    assert facts["EPS_TTM"]["value"] is None and facts["EPS_FY"]["value"] is None
+    assert facts["EPS_TTM"]["calc_status"] == "OK"
+    assert facts["EPS_TTM"]["state"] == "VALUE_WITHHELD"
+    assert "5.00" not in out and "4.00" not in out and '"5.0"' not in out
     assert facts["PE_TTM"]["calc_status"] == "OK" and facts["PE_FY"]["calc_status"] == "OK"
     assert facts["PE_TTM"]["evidence"]["method"] == "DIRECT_4Q"
     assert len(facts["PE_TTM"]["evidence"]["periods"]) == 4
@@ -329,3 +332,13 @@ def test_eps_path_blocked_when_split_fetch_failed(monkeypatch, capsys, tmp_path)
     rc, out, doc = run(capsys, "--price-precision", "0.01", "--sec-raw-dir", str(tmp_path))
     f = {x["metric"]: x for x in doc["results"][0]["facts"]}
     assert f["PE_TTM"]["reasons"] == ["EPS_SPLIT_BASIS_UNVERIFIED"]
+
+
+
+def test_eps_path_cik_mismatch_fails_closed(monkeypatch, capsys, tmp_path):
+    wrong = dict(GOOD_CF, cik=789019)                     # MSFT's CIK in AAPL's file
+    (tmp_path / "AAPL_companyfacts.json").write_text(json.dumps(wrong), encoding="utf-8")
+    _patch(monkeypatch, make_transport())
+    rc, out, doc = run(capsys, "--price-precision", "0.01", "--sec-raw-dir", str(tmp_path))
+    f = {x["metric"]: x for x in doc["results"][0]["facts"]}
+    assert f["PE_TTM"]["reasons"] == ["EPS_SOURCE_IDENTITY_MISMATCH"]

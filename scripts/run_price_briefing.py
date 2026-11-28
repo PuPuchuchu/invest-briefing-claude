@@ -55,7 +55,9 @@ from src.price.schema import (  # noqa: E402
 )
 from src.price.valuation import SplitBasisEvidence, compute_pe_eps  # noqa: E402
 from src.price_providers.calendar_io import load_calendar  # noqa: E402
-from src.price_providers.sec_eps import EpsSourceError, load_eps_source  # noqa: E402
+from src.price_providers.sec_eps import (  # noqa: E402
+    EpsSourceError, load_eps_source, load_ticker_ciks,
+)
 from src.price_providers.massive import (  # noqa: E402
     ADAPTER_SCHEMA_VERSION, MassivePriceProvider, observed_decimal_places,
 )
@@ -159,7 +161,8 @@ def _eps_metrics(symbol, raw, raw_status, expected, splits_resp, splits_failed, 
         return compute_pe_eps(raw_close=close, raw_status=raw_status, price_session=expected,
                               facts=None, split_evidence=evidence)
     try:
-        facts, shares = load_eps_source(Path(sec_raw_dir), symbol)
+        facts, shares = load_eps_source(Path(sec_raw_dir), symbol,
+                                        load_ticker_ciks().get(symbol))
     except EpsSourceError as exc:
         return compute_pe_eps(raw_close=close, raw_status=raw_status, price_session=expected,
                               facts=None, split_evidence=evidence, source_reason=exc.reason)
