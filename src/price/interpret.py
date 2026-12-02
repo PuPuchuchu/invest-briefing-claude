@@ -17,7 +17,10 @@ _LABELS = {
     "PRICE_VS_SMA50_PCT": "50일선 대비",
     "PRICE_VS_SMA200_PCT": "200일선 대비",
     "PRICE_VS_SMA40W_PCT": "40주선 대비",
-    "PE_TTM": "PER(TTM)",
+    "PE_TTM": "PER(TTM, 직접공시 4분기 EPS)",
+    "PE_FY": "PER(최근 회계연도 EPS)",
+    "EPS_TTM": "희석 EPS(TTM)",
+    "EPS_FY": "희석 EPS(회계연도)",
 }
 
 
@@ -25,6 +28,9 @@ def _fact_sentence(fact: dict) -> str:
     label = _LABELS.get(fact["metric"], fact["metric"])
     if fact["calc_status"] != "OK":
         return f"{label}: 계산 안 함 ({fact['calc_status']})"
+    if fact.get("state") == "VALUE_WITHHELD":
+        sign = " (0 이하)" if fact["interpretability"] == "NOT_MEANINGFUL" else ""
+        return f"{label}: 검증됨, 값 비공개{sign}"
     if fact["interpretability"] == "NOT_MEANINGFUL" or fact["value"] is None:
         return f"{label}: 의미 없음"
     value = Decimal(fact["value"])
