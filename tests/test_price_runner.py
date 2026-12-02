@@ -330,8 +330,13 @@ def test_eps_path_blocked_when_split_fetch_failed(monkeypatch, capsys, tmp_path)
     (tmp_path / "AAPL_companyfacts.json").write_text(json.dumps(GOOD_CF), encoding="utf-8")
     _patch(monkeypatch, make_transport(fail_splits=True))
     rc, out, doc = run(capsys, "--price-precision", "0.01", "--sec-raw-dir", str(tmp_path))
-    f = {x["metric"]: x for x in doc["results"][0]["facts"]}
-    assert f["PE_TTM"]["reasons"] == ["EPS_SPLIT_BASIS_UNVERIFIED"]
+    r = doc["results"][0]
+    f = {x["metric"]: x for x in r["facts"]}
+    # split fetch failure -> corporate actions UNVERIFIED -> common valuation gate
+    assert r["status"]["corporate_action"] == "UNVERIFIED"
+    for k in ("PE_TTM", "PE_FY", "EPS_TTM", "EPS_FY"):
+        assert f[k]["calc_status"] == "INVALID" and f[k]["value"] is None
+        assert f[k]["reasons"][0] == "CORPORATE_ACTION_BLOCKS_VALUATION"
 
 
 
@@ -342,3 +347,46 @@ def test_eps_path_cik_mismatch_fails_closed(monkeypatch, capsys, tmp_path):
     rc, out, doc = run(capsys, "--price-precision", "0.01", "--sec-raw-dir", str(tmp_path))
     f = {x["metric"]: x for x in doc["results"][0]["facts"]}
     assert f["PE_TTM"]["reasons"] == ["EPS_SOURCE_IDENTITY_MISMATCH"]
+
+
+# ------------------------------------------------------------------ EPS PER x corporate-action gate
+def test_eps_pe_blocked_under_pending_sec_momentum_unchanged(monkeypatch, capsys, tmp_path):
+    """NFLX case: R3 row 2 (PENDING_SEC) unlocks momentum but every valuation
+    number on the EPS path is withheld by the common gate."""
+    (tmp_path / "AAPL_companyfacts.json").write_text(json.dumps(GOOD_CF), encoding="utf-8")
+    _patch(monkeypatch, make_transport(splits_payload=split_payload(),
+                                       raw_split_day=SPLIT_DAY))
+    rc, out, doc = run(capsys, "--price-precision", "0.01", "--sec-raw-dir", str(tmp_path))
+    aapl, msft = doc["results"]
+    assert aapl["status"]["corporate_action"] == "PENDING_SEC"
+    assert set(momentum_statuses(aapl).values()) == {"OK"}
+    f = {x["metric"]: x for x in aapl["facts"]}
+    for k in ("PE_TTM", "PE_FY", "EPS_TTM", "EPS_FY"):
+        assert f[k]["calc_status"] == "INVALID"
+        assert f[k]["value"] is None and f[k].get("state") is None
+        assert f[k].get("evidence") is None
+        assert f[k]["reasons"][0] == "CORPORATE_ACTION_BLOCKS_VALUATION"
+        assert "SPLIT_PENDING_SEC" in f[k]["reasons"]
+    # ungated, GOOD_CF would give PE_TTM = close/5.00 and PE_FY = close/4.00
+    # (close = PRICE_MARK); no form of either number may reach stdout
+    for tok in ("864.3", "864.4", "1080.4", "1080.5"):
+        assert tok not in out
+    brief = "\n".join(doc["briefing"]["AAPL"])
+    assert "PER(TTM" in brief and "PER(최근" in brief      # shown, as blocked
+    assert PRICE_MARK not in out
+
+
+def test_eps_pe_gate_does_not_touch_other_tickers(monkeypatch, capsys, tmp_path):
+    # AAPL PENDING_SEC; MSFT clean -> MSFT keeps its EPS PER
+    msft_cf = dict(GOOD_CF, cik=789019, entityName="Microsoft")
+    (tmp_path / "AAPL_companyfacts.json").write_text(json.dumps(GOOD_CF), encoding="utf-8")
+    (tmp_path / "MSFT_companyfacts.json").write_text(json.dumps(msft_cf), encoding="utf-8")
+    _patch(monkeypatch, make_transport(splits_payload=split_payload(),
+                                       raw_split_day=SPLIT_DAY))
+    rc, out, doc = run(capsys, "--price-precision", "0.01", "--sec-raw-dir", str(tmp_path))
+    aapl, msft = doc["results"]
+    assert aapl["status"]["corporate_action"] == "PENDING_SEC"
+    assert msft["status"]["corporate_action"] == "NO_EVENT_VERIFIED"
+    m = {x["metric"]: x for x in msft["facts"]}
+    assert m["PE_TTM"]["calc_status"] == "OK" and m["PE_FY"]["calc_status"] == "OK"
+    assert m["EPS_TTM"]["state"] == "VALUE_WITHHELD"

@@ -218,6 +218,16 @@ def ttm_period_warnings(ni: NiTtmInput) -> list[str]:
     return [Reason.NI_TTM_PERIOD_ANOMALY]
 
 
+def valuation_gate(corporate_actions: CorporateActionAssessment) -> tuple[str, ...]:
+    """Common corporate-action eligibility gate for every valuation number
+    (market-cap PE_TTM and EPS-path PE_TTM/PE_FY/EPS_*). Empty tuple = allowed
+    (CONFIRMED / NO_EVENT_VERIFIED); otherwise the blocking reasons
+    (CORPORATE_ACTION_BLOCKS_VALUATION followed by the assessment's reasons)."""
+    if corporate_actions.valuation_roll_eligible:
+        return ()
+    return (Reason.CORPORATE_ACTION_BLOCKS_VALUATION, *corporate_actions.reasons)
+
+
 def compute_pe_ttm(*, prices: Sequence[ClassPriceInput],
                    shares: Sequence[ClassSharesInput],
                    class_mapping_resolved: bool,
@@ -251,9 +261,9 @@ def compute_pe_ttm(*, prices: Sequence[ClassPriceInput],
                 or not s.shares_as_of <= s.shares_filed:
             return _invalid(Reason.SHARES_PIT_VIOLATION)
 
-    if not corporate_actions.valuation_roll_eligible:
-        return _invalid(Reason.CORPORATE_ACTION_BLOCKS_VALUATION,
-                        *corporate_actions.reasons)
+    blocked = valuation_gate(corporate_actions)
+    if blocked:
+        return _invalid(*blocked)
 
     ni_reasons = validate_ni_ttm(ni_ttm, price_session)
     if ni_reasons in ([Reason.NI_TTM_MISSING], [Reason.NI_TTM_UNVALIDATED]):
@@ -590,12 +600,23 @@ def _evidence(sel: EpsSelection) -> dict:
 def compute_pe_eps(*, raw_close: Optional[Decimal], raw_status: RawPriceStatus,
                    price_session: date, facts: Optional[Sequence[EpsFact]],
                    split_evidence: Optional[SplitBasisEvidence],
+                   corporate_actions: CorporateActionAssessment,
                    sec_shares: Sequence[SharesFact] = (),
                    source_reason: Optional[str] = None) -> dict[str, MetricResult]:
-    """PE_TTM, PE_FY, EPS_TTM, EPS_FY for one ticker (EPS path)."""
+    """PE_TTM, PE_FY, EPS_TTM, EPS_FY for one ticker (EPS path).
+
+    The corporate-action valuation gate is applied first and independently of
+    the EPS source: when it blocks (PENDING_SEC, UNVERIFIED, CANDIDATE, ...)
+    all four metrics are INVALID with no value, no state and no evidence."""
     names = ((METRIC_EPS_TTM, METRIC_PE_TTM, select_eps_ttm, Reason.EPS_NONPOSITIVE_TTM),
              (METRIC_EPS_FY, METRIC_PE_FY, select_eps_fy, Reason.EPS_NONPOSITIVE_FY))
     out: dict[str, MetricResult] = {}
+    blocked = valuation_gate(corporate_actions)
+    if blocked:
+        for eps_name, pe_name, _, _ in names:
+            out[eps_name] = MetricResult(eps_name, CalcStatus.INVALID, reasons=blocked)
+            out[pe_name] = MetricResult(pe_name, CalcStatus.INVALID, reasons=blocked)
+        return out
     if facts is None:
         reason = source_reason or Reason.EPS_SOURCE_MISSING
         status = CalcStatus.INVALID if reason == Reason.EPS_SOURCE_MALFORMED else CalcStatus.MISSING
