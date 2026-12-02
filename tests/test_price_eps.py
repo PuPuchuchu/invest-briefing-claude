@@ -7,9 +7,11 @@ from decimal import Decimal as D
 
 import pytest
 
-from src.price.schema import CalcStatus, Interpretability, RawPriceStatus, Reason
+from src.price.corporate_actions import CorporateActionAssessment
+from src.price.schema import CalcStatus, CorporateActionStatus, Interpretability, RawPriceStatus, Reason
 from src.price.valuation import (
     EpsFact, SharesFact, SplitBasisEvidence, check_split_basis, compute_pe_eps,
+    valuation_gate,
     select_eps_fy, select_eps_ttm,
 )
 from src.price_providers.sec_eps import (
@@ -41,9 +43,13 @@ Q3_25 = f("2025-07-01", "2025-09-30", "1.00", "2025-10-30")
 BASE = [Q1_25, Q2_25, Q3_25, Q4_25, FY_25, Q1, H1, Q2, M9, Q3]
 
 
-def pe(facts, close=CLOSE, ev=EV, shares=(), status=RawPriceStatus.OK, session=S):
+CA_OK = CorporateActionAssessment(CorporateActionStatus.NO_EVENT_VERIFIED, (), 0, True, "16")
+
+
+def pe(facts, close=CLOSE, ev=EV, shares=(), status=RawPriceStatus.OK, session=S, ca=CA_OK):
     return compute_pe_eps(raw_close=close, raw_status=status, price_session=session,
-                          facts=facts, split_evidence=ev, sec_shares=shares)
+                          facts=facts, split_evidence=ev, sec_shares=shares,
+                          corporate_actions=ca)
 
 
 # ------------------------------------------------------------------ 1, 2, 18
@@ -455,3 +461,66 @@ def test_split_same_day_as_only_filing_blocks_fy():
     assert pe(BASE, ev=ev)["PE_FY"].reasons == (Reason.EPS_SPLIT_BASIS_UNRESTATED,)
     ev = SplitBasisEvidence(date(2025, 9, 23), S, (date(2026, 2, 9),))    # day before
     assert pe(BASE, ev=ev)["PE_FY"].calc_status is CalcStatus.OK
+
+
+# ------------------------------------------------------------------ corporate-action valuation gate
+CA = CorporateActionStatus
+VAL_METRICS = ("PE_TTM", "PE_FY", "EPS_TTM", "EPS_FY")
+BLOCKED = {
+    CA.PENDING_SEC: CorporateActionAssessment(
+        CA.PENDING_SEC, (Reason.SPLIT_PENDING_SEC,), 1, True, "2"),
+    CA.UNVERIFIED: CorporateActionAssessment(
+        CA.UNVERIFIED, (Reason.SPLIT_FETCH_FAILED,), 0, False, None),
+    CA.CANDIDATE: CorporateActionAssessment(
+        CA.CANDIDATE, (Reason.UNSUPPORTED_SCENARIO,), 0, False, None),
+}
+CA_CONFIRMED = CorporateActionAssessment(CA.CONFIRMED, (), 1, True, "1")
+
+
+@pytest.mark.parametrize("status", list(BLOCKED))
+def test_gate_blocks_all_eps_valuation(status):
+    ca = BLOCKED[status]
+    out = pe(BASE, ca=ca)                          # EPS data alone would pass
+    for m in VAL_METRICS:
+        r = out[m]
+        assert r.calc_status is CalcStatus.INVALID
+        assert r.value is None and r.state is None and r.evidence is None
+        assert r.reasons == (Reason.CORPORATE_ACTION_BLOCKS_VALUATION,) + ca.reasons
+    assert valuation_gate(ca) == (Reason.CORPORATE_ACTION_BLOCKS_VALUATION,) + ca.reasons
+
+
+@pytest.mark.parametrize("status", list(BLOCKED))
+def test_gate_wins_over_source_problems(status):
+    # gate is independent of the EPS source: missing source still reports the gate
+    out = compute_pe_eps(raw_close=CLOSE, raw_status=RawPriceStatus.OK, price_session=S,
+                         facts=None, split_evidence=None, corporate_actions=BLOCKED[status],
+                         source_reason=Reason.EPS_SOURCE_MALFORMED)
+    assert all(out[m].reasons[0] == Reason.CORPORATE_ACTION_BLOCKS_VALUATION
+               for m in VAL_METRICS)
+
+
+def test_gate_status_coverage_matches_eligibility():
+    # every status is either gated here or valuation-eligible; no third path
+    for st in CA:
+        ca = CorporateActionAssessment(st, (), 0, True, None)
+        assert bool(valuation_gate(ca)) is (st not in (CA.CONFIRMED, CA.NO_EVENT_VERIFIED))
+
+
+def test_confirmed_allows_eps_pe():
+    out = pe(BASE, ca=CA_CONFIRMED)
+    assert out["PE_TTM"].calc_status is CalcStatus.OK and out["PE_TTM"].value == D(24)
+    assert out["PE_FY"].calc_status is CalcStatus.OK and out["PE_FY"].value == D(30)
+    assert out["EPS_TTM"].state == "VALUE_WITHHELD" and out["EPS_TTM"].value is None
+    assert Reason.CORPORATE_ACTION_BLOCKS_VALUATION not in out["PE_TTM"].reasons
+
+
+def test_confirmed_still_blocked_by_split_basis_failure():
+    ev = SplitBasisEvidence(date(2025, 9, 23), S, (SPLIT,))
+    out = pe(BASE, ev=ev, ca=CA_CONFIRMED)
+    for m in VAL_METRICS:
+        assert out[m].calc_status is CalcStatus.INVALID and out[m].value is None
+        assert out[m].reasons == (Reason.EPS_SPLIT_BASIS_UNRESTATED,)
+    out = pe(BASE, ev=None, ca=CA_CONFIRMED)
+    assert out["PE_TTM"].calc_status is CalcStatus.INVALID
+    assert Reason.CORPORATE_ACTION_BLOCKS_VALUATION not in out["PE_TTM"].reasons
+

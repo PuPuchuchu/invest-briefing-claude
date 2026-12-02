@@ -159,14 +159,17 @@ def _eps_metrics(symbol, raw, raw_status, expected, splits_resp, splits_failed, 
                                           if e.symbol == symbol})))
     if sec_raw_dir is None:
         return compute_pe_eps(raw_close=close, raw_status=raw_status, price_session=expected,
+                              corporate_actions=ca,
                               facts=None, split_evidence=evidence)
     try:
         facts, shares = load_eps_source(Path(sec_raw_dir), symbol,
                                         load_ticker_ciks().get(symbol))
     except EpsSourceError as exc:
         return compute_pe_eps(raw_close=close, raw_status=raw_status, price_session=expected,
+                              corporate_actions=ca,
                               facts=None, split_evidence=evidence, source_reason=exc.reason)
     return compute_pe_eps(raw_close=close, raw_status=raw_status, price_session=expected,
+                          corporate_actions=ca,
                           facts=facts, split_evidence=evidence, sec_shares=shares)
 
 
