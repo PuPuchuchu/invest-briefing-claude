@@ -337,6 +337,7 @@ def test_eps_path_blocked_when_split_fetch_failed(monkeypatch, capsys, tmp_path)
     for k in ("PE_TTM", "PE_FY", "EPS_TTM", "EPS_FY"):
         assert f[k]["calc_status"] == "INVALID" and f[k]["value"] is None
         assert f[k]["reasons"][0] == "CORPORATE_ACTION_BLOCKS_VALUATION"
+    assert r["validation"]["data_success"] is False       # momentum also blocked
 
 
 
@@ -373,6 +374,11 @@ def test_eps_pe_blocked_under_pending_sec_momentum_unchanged(monkeypatch, capsys
         assert tok not in out
     brief = "\n".join(doc["briefing"]["AAPL"])
     assert "PER(TTM" in brief and "PER(최근" in brief      # shown, as blocked
+    # policy withholding is not a data failure (PENDING_SEC momentum is OK)
+    assert aapl["validation"]["data_success"] is True
+    assert sorted(aapl["validation"]["policy_blocked_facts"]) == \
+        ["EPS_FY", "EPS_TTM", "PE_FY", "PE_TTM"]
+    assert doc["run"]["data_success_all"] is True
     assert PRICE_MARK not in out
 
 

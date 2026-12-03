@@ -55,7 +55,7 @@ def marker_bars(basis, days):
     return out
 
 
-def pipeline():
+def pipeline(extra=None):
     days = weekdays_until(date(2026, 11, 23), 260)
     raw = marker_bars(Basis.RAW, days)
     adj = marker_bars(Basis.SPLIT_ADJUSTED, days)
@@ -88,6 +88,7 @@ def pipeline():
                            RawPriceStatus.OK, AdjustedPriceStatus.OK)
     meta = ProviderMetadata("synthetic", SCHEMA_VERSION,
                             "SPLIT_ONLY(provider adjusted=true)", d0, TS)
+    metrics.update(extra or {})
     return build_result(ticker="AAA", evaluation_date=date(2026, 11, 24),
                         metrics=metrics, statuses=statuses, freshness=fr,
                         provider=meta, config_version="cfg-test")
@@ -151,3 +152,40 @@ def test_ephemeral_only_no_io_network_or_logging_in_package():
         src = f.read_text(encoding="utf-8")
         for pat in FORBIDDEN:
             assert not re.search(pat, src, re.M), (f.name, pat)
+
+
+# ------------------------------------------------------------------ policy block vs data failure
+GATE = (Reason.CORPORATE_ACTION_BLOCKS_VALUATION, Reason.SPLIT_PENDING_SEC)
+
+
+def test_gate_blocked_valuation_is_not_a_data_failure():
+    blocked = {k: MetricResult(k, CalcStatus.INVALID, reasons=GATE)
+               for k in ("PE_TTM", "PE_FY", "EPS_TTM", "EPS_FY")}
+    r = pipeline(blocked)
+    assert r["validation"]["data_success"] is True
+    assert r["validation"]["policy_blocked_facts"] == ["PE_TTM", "PE_FY", "EPS_TTM", "EPS_FY"]
+    f = {x["metric"]: x for x in r["facts"]}
+    assert all(f[k]["calc_status"] == "INVALID" and f[k]["value"] is None for k in blocked)
+
+
+def test_other_invalid_still_fails_data_success():
+    r = pipeline({"PE_FY": MetricResult("PE_FY", CalcStatus.INVALID,
+                                        reasons=(Reason.EPS_SPLIT_BASIS_UNRESTATED,))})
+    assert r["validation"]["data_success"] is False
+    assert r["validation"]["policy_blocked_facts"] == []
+
+
+def test_gate_reason_must_be_first_to_count_as_policy_block():
+    r = pipeline({"PE_FY": MetricResult(
+        "PE_FY", CalcStatus.INVALID,
+        reasons=(Reason.EPS_SOURCE_MALFORMED, Reason.CORPORATE_ACTION_BLOCKS_VALUATION))})
+    assert r["validation"]["data_success"] is False
+
+
+def test_policy_block_does_not_mask_a_real_failure_elsewhere():
+    r = pipeline({
+        "PE_FY": MetricResult("PE_FY", CalcStatus.INVALID, reasons=GATE),
+        "RSI_14D": MetricResult("RSI_14D", CalcStatus.INVALID,
+                                reasons=(Reason.UNSUPPORTED_SCENARIO,))})
+    assert r["validation"]["data_success"] is False
+    assert r["validation"]["policy_blocked_facts"] == ["PE_FY"]

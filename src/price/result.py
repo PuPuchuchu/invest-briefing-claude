@@ -98,6 +98,7 @@ def build_result(*, ticker: str, evaluation_date: date,
     facts = []
     reason_codes: list[str] = []
     any_invalid = False
+    policy_blocked: list[str] = []
     for name, m in metrics.items():
         if name not in ALLOWED_FACTS or m.name != name:
             raise ValueError(Reason.FACT_NOT_ALLOWED)
@@ -109,7 +110,13 @@ def build_result(*, ticker: str, evaluation_date: date,
         elif m.calc_status is CalcStatus.OK and m.value is not None:
             value = _round(m.value, places)
         if m.calc_status is CalcStatus.INVALID:
-            any_invalid = True
+            if m.reasons[:1] == (Reason.CORPORATE_ACTION_BLOCKS_VALUATION,):
+                # deliberate policy withholding by the common valuation gate,
+                # not a data failure: the fact stays INVALID with no value,
+                # but it does not by itself fail data_success
+                policy_blocked.append(name)
+            else:
+                any_invalid = True
         facts.append({
             "metric": name,
             "calc_status": m.calc_status.value,
@@ -162,6 +169,7 @@ def build_result(*, ticker: str, evaluation_date: date,
         "validation": {
             "facts_allowed_only": True,
             "data_success": data_success,
+            "policy_blocked_facts": policy_blocked,
         },
         "reason_codes": sorted(set(reason_codes)),
     }
