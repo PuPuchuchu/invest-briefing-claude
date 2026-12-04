@@ -39,6 +39,11 @@ from src.price.schema import (
 
 RESULT_SCHEMA_VERSION = "price_result_v0.1"
 
+# exact reason tuple valuation.valuation_gate() emits for a PENDING_SEC
+# assessment (corporate_actions R3 row 2); the only INVALID that is a policy
+# block rather than a data failure
+POLICY_BLOCK_REASONS = (Reason.CORPORATE_ACTION_BLOCKS_VALUATION, Reason.SPLIT_PENDING_SEC)
+
 # metric -> (unit, decimal places)
 ALLOWED_FACTS: dict[str, tuple[str, int]] = {
     "RSI_14D": ("INDEX_0_100", 1),
@@ -110,10 +115,13 @@ def build_result(*, ticker: str, evaluation_date: date,
         elif m.calc_status is CalcStatus.OK and m.value is not None:
             value = _round(m.value, places)
         if m.calc_status is CalcStatus.INVALID:
-            if m.reasons[:1] == (Reason.CORPORATE_ACTION_BLOCKS_VALUATION,):
-                # deliberate policy withholding by the common valuation gate,
-                # not a data failure: the fact stays INVALID with no value,
-                # but it does not by itself fail data_success
+            if tuple(m.reasons) == POLICY_BLOCK_REASONS:
+                # deliberate policy withholding by the common valuation gate
+                # for PENDING_SEC (data verified, only SEC confirmation
+                # pending), not a data failure: the fact stays INVALID with
+                # no value but does not by itself fail data_success. Any
+                # other or additional reason (UNVERIFIED / CANDIDATE causes,
+                # source or calculation errors) counts as a data failure.
                 policy_blocked.append(name)
             else:
                 any_invalid = True
