@@ -214,3 +214,39 @@ def test_summary_does_not_mutate_or_alias_input():
     g = bs.growth_summary(r)
     g["components"]["revenue_yoy"]["value"] = 9
     assert r == before
+
+
+# ---------------------------------------------------------------- GPT PR #41 review: malformed types are contract errors
+@pytest.mark.parametrize("comp,code", [
+    ({"status": ["OK"], "value": None}, "GROWTH_STATUS_UNREGISTERED"),
+    ({"status": {"s": "OK"}, "value": None}, "GROWTH_STATUS_UNREGISTERED"),
+    ({"status": 1, "value": None}, "GROWTH_STATUS_UNREGISTERED"),
+    ({"status": "INVALID", "value": None, "reason_code": ["NONPOSITIVE_CURRENT"]}, "GROWTH_REASON_UNREGISTERED"),
+    ({"status": "INVALID", "value": None, "reason_code": {"c": 1}}, "GROWTH_REASON_UNREGISTERED"),
+    ({"status": "WITHHELD", "value": None, "reason_code": ["GOVERNANCE_WITHHELD"]}, "GROWTH_REASON_UNREGISTERED"),
+    ({"status": "OK", "value": 10 ** 400}, "GROWTH_OK_VALUE_INVALID"),
+    ({"status": "OK", "value": -(10 ** 400)}, "GROWTH_OK_VALUE_INVALID"),
+])
+def test_malformed_growth_types_raise_contract_error_not_python_error(comp, code):
+    with pytest.raises(bs.SummaryContractError) as ei:
+        bs.growth_summary(_result({"revenue_yoy": comp}))
+    assert ei.value.code == code
+    assert "10000000000" not in str(ei.value)
+
+
+@pytest.mark.parametrize("status,reason,expect", [
+    (["OK"], None, "SUFFICIENCY_STATUS_UNREGISTERED"),
+    ({"s": "MISSING"}, "INSUFFICIENT_HISTORY", "SUFFICIENCY_STATUS_UNREGISTERED"),
+    ("MISSING", ["INSUFFICIENT_HISTORY"], "SUFFICIENCY_REASON_UNREGISTERED"),
+    ("MISSING", {"c": 1}, "SUFFICIENCY_REASON_UNREGISTERED"),
+])
+def test_malformed_sufficiency_types_raise_contract_error(status, reason, expect):
+    entry = {"metric": "eps_yoy", "calculation_status": status, "reason_code": reason}
+    with pytest.raises(bs.SummaryContractError) as ei:
+        bs.sufficiency_summary(_result(sufficiency={"eps_yoy": entry}))
+    assert ei.value.code == expect
+
+
+def test_large_finite_int_value_is_accepted():
+    g = bs.growth_summary(_result({"revenue_yoy": _ok("revenue_yoy", 10 ** 15)}))
+    assert g["components"]["revenue_yoy"]["value"] == 10 ** 15

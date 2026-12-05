@@ -98,9 +98,13 @@ def _date_or_none(value: Any, metric: str, field: str) -> str | None:
 
 def _growth_component(metric: str, comp: dict) -> dict:
     status = comp.get("status")
-    if status not in GROWTH_STATUSES:
+    # type check first: an unhashable / non-string value must become a
+    # contract violation, not a TypeError from the set membership test
+    if not isinstance(status, str) or status not in GROWTH_STATUSES:
         raise SummaryContractError("GROWTH_STATUS_UNREGISTERED", metric)
     code = comp.get("reason_code")
+    if code is not None and not isinstance(code, str):
+        raise SummaryContractError("GROWTH_REASON_UNREGISTERED", metric)
     out = dict.fromkeys(GROWTH_COMPONENT_KEYS)
     out["status"] = status
     if status == STATUS_WITHHELD:
@@ -112,8 +116,13 @@ def _growth_component(metric: str, comp: dict) -> dict:
         return out
     if status == "OK":
         value = comp.get("value")
-        if isinstance(value, bool) or not isinstance(value, (int, float)) \
-                or not math.isfinite(value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise SummaryContractError("GROWTH_OK_VALUE_INVALID", metric)
+        try:
+            finite = math.isfinite(value)
+        except (OverflowError, TypeError, ValueError):  # e.g. an int beyond float range
+            finite = False
+        if not finite:
             raise SummaryContractError("GROWTH_OK_VALUE_INVALID", metric)
         if code is not None:
             raise SummaryContractError("GROWTH_REASON_UNREGISTERED", metric)
@@ -138,8 +147,10 @@ def _growth_component(metric: str, comp: dict) -> dict:
 def _sufficiency_component(metric: str, comp: dict) -> dict:
     status = comp.get("calculation_status")
     code = comp.get("reason_code")
-    if status not in SUFFICIENCY_STATUSES:
+    if not isinstance(status, str) or status not in SUFFICIENCY_STATUSES:
         raise SummaryContractError("SUFFICIENCY_STATUS_UNREGISTERED", metric)
+    if code is not None and not isinstance(code, str):
+        raise SummaryContractError("SUFFICIENCY_REASON_UNREGISTERED", metric)
     allowed = {
         "OK": {None},
         "INVALID": {None},
