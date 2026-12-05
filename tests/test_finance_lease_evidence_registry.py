@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from b5_stage_fixtures import with_b5_stages
 from src.fundamentals.batch_runner import STATUS_OK, run_batch
 from src.fundamentals.finance_lease_evidence_registry import (
     LOOKUP_DUPLICATE_EVIDENCE,
@@ -271,8 +272,8 @@ def test_flag_only_when_finance_leases_are_outside():
 
 def _pipeline_with(total_debt):
     def pipeline(**kwargs):
-        return {"ticker": kwargs["ticker"], "stages": {
-            "normalization": {"status": "OK", "normalized": {"metrics": {"total_debt": dict(total_debt)}}}}}
+        return with_b5_stages({"ticker": kwargs["ticker"], "stages": {  # B5/D7: real pipeline always builds both stages
+            "normalization": {"status": "OK", "normalized": {"metrics": {"total_debt": dict(total_debt)}}}}})
     return pipeline
 
 
