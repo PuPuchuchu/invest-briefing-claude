@@ -10,6 +10,7 @@ import copy
 import json
 
 import pytest
+from b5_stage_fixtures import with_b5_stages
 
 from src.fundamentals import batch_coverage as cov
 from src.fundamentals import metric_eligibility_registry as reg
@@ -287,7 +288,7 @@ def _pipeline(metrics_by_ticker, calls=None, fail_for=()):
         rows = kwargs.get("metric_eligibility_rows")
         gate = (reg.apply_metric_eligibility_gate({"metrics": metrics}, kwargs["cik"], kwargs["evaluation_date"], rows)
                 if rows is not None else {"status": "SKIPPED"})
-        return _result(metrics, gate=gate)
+        return with_b5_stages(_result(metrics, gate=gate))  # B5/D7: the real pipeline always builds both stages
     return pipeline
 
 

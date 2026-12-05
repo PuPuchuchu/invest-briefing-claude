@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 
 import pytest
+from b5_stage_fixtures import with_b5_stages  # B5/D7: fakes carry the stages the real pipeline always builds
 
 from src.fundamentals.batch_runner import (
     STATUS_ERROR,
@@ -72,7 +73,7 @@ def _fake_pipeline(calls, fail_for=()):
         calls.append(kwargs)
         if kwargs["ticker"] in fail_for:
             raise ValueError(f"boom {kwargs['ticker']}")
-        return {
+        return with_b5_stages({
             "ticker": kwargs["ticker"],
             "stages": {
                 "company_type_validation": {"status": "OK"},
@@ -91,7 +92,7 @@ def _fake_pipeline(calls, fail_for=()):
                     },
                 },
             },
-        }
+        })
 
     return pipeline
 
@@ -341,3 +342,155 @@ def test_quality_error_ticker_stays_ok_and_others_unaffected(tmp_path):
         doc = json.loads((out / f"{t}.json").read_text(encoding="utf-8"))
         assert doc["stages"]["quality"]["status"] == ("ERROR" if t == "BBB" else "OK")
     assert json.loads((out / "BBB.json").read_text(encoding="utf-8"))["stages"]["quality"] == _Q_ERROR
+
+
+# ---------------------------------------------------------------- B5: growth / data_sufficiency summaries (D7 strict)
+from src.fundamentals import batch_runner as _br  # noqa: E402
+from src.fundamentals import batch_summaries as _bs  # noqa: E402
+
+_PRE_PIPELINE_KEYS = ["ticker", "cik", "company_type_lookup_status", "company_type", "raw_input", "raw_source"]
+_OK_KEYS = _PRE_PIPELINE_KEYS + ["status", "stage_statuses", "metrics", "quality", "growth", "data_sufficiency"]
+_OK_BRANCH_KEYS = {"total_debt_including_finance_leases", "eligibility", "stage_statuses", "metrics", "quality",
+                   "growth", "data_sufficiency"}
+
+
+def _b5_run(tmp_path, pipeline, **kw):
+    out = tmp_path / "out"
+    summary = run_batch(evaluation_date="2026-10-27", company_type_rows=CT_ROWS, membership_rows=MEMBERS,
+                        pipeline_fn=pipeline, fetch_fn=_fake_fetch([]), raw_dir=tmp_path / "raw", output_dir=out, **kw)
+    return {r["ticker"]: r for r in summary["records"]}, out
+
+
+def _project_growth(ticker_doc):
+    """Independent projection (test-side) of the ticker file onto the B5 contract."""
+    comps = ticker_doc["stages"]["growth"]["growth"]["components"]
+    out = {}
+    for m, c in comps.items():
+        cur, base = (("end_period_end", "start_period_end") if m == "revenue_cagr_3y"
+                     else ("current_period_end", "previous_period_end"))
+        ok = c["status"] == "OK"
+        out[m] = {"status": c["status"], "value": c.get("value") if ok else None,
+                  "reason_code": None if c["status"] in ("OK", "MISSING") else c.get("reason_code"),
+                  "period_end": c.get(cur) if ok else None, "base_period_end": c.get(base) if ok else None}
+    return out
+
+
+def test_b5_withheld_constants_mirror_registry():
+    from src.fundamentals import metric_eligibility_registry as reg
+    assert _bs.STATUS_WITHHELD == reg.STATUS_WITHHELD
+    assert _bs.REASON_GOVERNANCE_WITHHELD == reg.DEPENDENT_REASON_WITHHELD == reg.SUFFICIENCY_REASON_WITHHELD
+
+
+def test_b5_ok_record_key_order_and_projection_matches_ticker_file(tmp_path):
+    inner = _fake_pipeline([])
+
+    def pipeline(**kw):
+        r = inner(**kw)
+        comps = r["stages"]["growth"]["growth"]["components"]
+        comps["revenue_yoy"] = {"status": "OK", "metric": "revenue_yoy", "value": 0.1234, "stars": 4,
+                                "source": ["historical", "quarterly"],
+                                "current_period_end": "2026-09-27", "previous_period_end": "2025-09-28"}
+        comps["eps_yoy"] = {"status": "INVALID", "metric": "eps_yoy", "value": None, "reason": "x",
+                            "reason_code": "SAME_FILING_COMPARATIVE_UNAVAILABLE", "stars": None}
+        comps["fcf_yoy"] = {"status": "WITHHELD", "value": None, "reason_code": "GOVERNANCE_WITHHELD",
+                            "withheld_inputs": ["cfo"], "materialized": True, "original_status": "OK",
+                            "set_by": "DEC055_GATE", "reason": "r"}
+        r["stages"]["data_sufficiency"]["sufficiency"]["fcf_yoy"] = {
+            "metric": "fcf_yoy", "calculation_status": "WITHHELD", "reason_code": "GOVERNANCE_WITHHELD", "detail": "d"}
+        return r
+    by, out = _b5_run(tmp_path, pipeline)
+    for t in ("AAA", "BBB"):
+        rec = by[t]
+        assert rec["status"] == STATUS_OK
+        assert list(rec) == _OK_KEYS                          # pre-B5 order kept, two keys appended after quality
+        doc = json.loads((out / f"{t}.json").read_text(encoding="utf-8"))
+        assert rec["growth"]["components"] == _project_growth(doc)
+        assert rec["growth"]["schema_version"] == doc["stages"]["growth"]["growth"]["schema_version"]
+        suff = doc["stages"]["data_sufficiency"]["sufficiency"]
+        assert rec["data_sufficiency"]["components"] == {
+            m: {"calculation_status": v["calculation_status"], "reason_code": v["reason_code"]} for m, v in suff.items()}
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert "stars" not in json.dumps([r.get("growth") for r in summary["records"]])
+
+
+def _drop(stage):
+    inner = _fake_pipeline([])
+
+    def pipeline(**kw):
+        r = inner(**kw)
+        if kw["ticker"] == "AAA":
+            del r["stages"][stage]
+        return r
+    return pipeline
+
+
+def _corrupt(stage):
+    inner = _fake_pipeline([])
+
+    def pipeline(**kw):
+        r = inner(**kw)
+        if kw["ticker"] == "AAA":
+            if stage == "growth":
+                r["stages"]["growth"]["growth"]["components"]["revenue_yoy"]["status"] = "NEW_STATE"
+            else:
+                r["stages"]["data_sufficiency"]["sufficiency"]["revenue_yoy"]["reason_code"] = "MADE_UP"
+        return r
+    return pipeline
+
+
+@pytest.mark.parametrize("pipeline_factory,stage,code", [
+    (_drop, "growth", "STAGE_MISSING:growth"),
+    (_drop, "data_sufficiency", "STAGE_MISSING:data_sufficiency"),
+    (_corrupt, "growth", "GROWTH_STATUS_UNREGISTERED:revenue_yoy"),
+    (_corrupt, "data_sufficiency", "SUFFICIENCY_REASON_UNREGISTERED:revenue_yoy"),
+])
+def test_b5_d7_contract_violation_makes_only_that_ticker_error(tmp_path, pipeline_factory, stage, code):
+    by, out = _b5_run(tmp_path, pipeline_factory(stage))
+    aaa, bbb = by["AAA"], by["BBB"]
+    assert aaa["status"] == STATUS_ERROR and aaa["error_type"] == "SummaryContractError"
+    assert aaa["error"] == code and "MADE_UP" not in aaa["error"]
+    assert not (_OK_BRANCH_KEYS & set(aaa))                      # no partial OK keys (staged update)
+    assert not (out / "AAA.json").exists()
+    assert bbb["status"] == STATUS_OK and list(bbb) == _OK_KEYS      # the other ticker is unaffected
+
+
+def _baseline_error_keys(tmp_path):
+    by, _ = _b5_run(tmp_path / "base", _fake_pipeline([], fail_for={"AAA"}))
+    return list(by["AAA"])
+
+
+@pytest.mark.parametrize("target", ["_attach_debt_tiers", "_stage_statuses", "_metric_summary", "_quality_summary",
+                                    "growth_summary", "sufficiency_summary", "eligibility_gate_read"])
+def test_b5_staged_update_leaves_no_partial_keys(tmp_path, monkeypatch, target):
+    baseline = _baseline_error_keys(tmp_path)
+    assert baseline == _PRE_PIPELINE_KEYS + ["status", "error_type", "error"]
+    pipeline = _fake_pipeline([])
+    kw = {"finance_lease_evidence_rows": []}
+    if target == "eligibility_gate_read":
+        class _Stages(dict):
+            def get(self, key, default=None):
+                if key == "eligibility_gate":
+                    raise RuntimeError("injected")
+                return super().get(key, default)
+        inner = pipeline
+
+        def pipeline(**k):
+            r = inner(**k)
+            r["stages"] = _Stages(r["stages"])
+            return r
+        kw["metric_eligibility_rows"] = []
+        monkeypatch.setattr(_br, "_attach_debt_tiers", lambda *a, **k: None)
+    else:
+        if target == "_attach_debt_tiers":
+            pass
+        else:
+            monkeypatch.setattr(_br, "_attach_debt_tiers", lambda *a, **k: None)
+
+        def boom(*a, **k):
+            raise RuntimeError("injected")
+        monkeypatch.setattr(_br, target, boom)
+    by, out = _b5_run(tmp_path / "run", pipeline, **kw)
+    for t in ("AAA", "BBB"):
+        assert by[t]["status"] == STATUS_ERROR
+        assert list(by[t]) == baseline, target
+        assert not (out / f"{t}.json").exists()

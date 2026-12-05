@@ -56,6 +56,7 @@ from src.fundamentals.batch_coverage import (
     render_coverage_markdown,
 )
 from src.fundamentals.orchestrator import SEC_PIT_POLICY_VERSION, sec_filed_cutoff_for
+from src.fundamentals.batch_summaries import growth_summary, sufficiency_summary
 from src.fundamentals import sec_snapshot
 
 BATCH_SCHEMA_VERSION = "fundamentals_batch.v2"
@@ -611,19 +612,28 @@ def run_batch(
                     else {}
                 ),
             )
+            # B5 staged update: every key of the OK branch is built first and
+            # applied in ONE record.update(), so an exception while building
+            # any of them leaves no partial OK keys on the (ERROR) record.
+            # Insertion order equals the pre-B5 assignment order; growth and
+            # data_sufficiency are appended after quality.
+            staged: dict[str, Any] = {}
             if finance_lease_evidence_rows is not None:
-                record["total_debt_including_finance_leases"] = _attach_debt_tiers(
+                staged["total_debt_including_finance_leases"] = _attach_debt_tiers(
                     result, cik, evaluation_date, finance_lease_evidence_rows
                 )
             if metric_eligibility_rows is not None:
                 gate = (result.get("stages") or {}).get("eligibility_gate") or {}
-                record["eligibility"] = {
+                staged["eligibility"] = {
                     key: gate.get(key) for key in ("status", "withheld", "scoped", "not_yet_available", "no_record")
                 }
-            record["status"] = STATUS_OK
-            record["stage_statuses"] = _stage_statuses(result)
-            record["metrics"] = _metric_summary(result)
-            record["quality"] = _quality_summary(result)
+            staged["status"] = STATUS_OK
+            staged["stage_statuses"] = _stage_statuses(result)
+            staged["metrics"] = _metric_summary(result)
+            staged["quality"] = _quality_summary(result)
+            staged["growth"] = growth_summary(result)
+            staged["data_sufficiency"] = sufficiency_summary(result)
+            record.update(staged)
             results[ticker] = result
             if output_dir is not None:
                 with (output_dir / f"{ticker}.json").open("w", encoding="utf-8") as f:
