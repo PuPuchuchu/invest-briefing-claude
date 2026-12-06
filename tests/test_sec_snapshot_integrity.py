@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from b5_stage_fixtures import with_b5_stages
 
 from src.fundamentals import sec_snapshot as snap
 from src.fundamentals.batch_runner import run_batch
@@ -285,11 +286,11 @@ def _fake_pipeline(after_load=None):
     def pipeline(**kwargs):
         if after_load:
             after_load()
-        return {"stages": {
+        return with_b5_stages({"stages": {  # B5/D7: the real pipeline always builds both stages
             "pit_gating": {"status": "OK", "evaluation_date": "2026-11-02",
                            "sec_filed_cutoff_date": "2026-11-01", "sec_pit_policy_version": "SEC_PIT_NEXT_KST_DAY_V1"},
             "normalization": {"normalized": {"metrics": {"revenue": {"status": "OK", "value": 1}}}},
-        }}
+        }})
     return pipeline
 
 

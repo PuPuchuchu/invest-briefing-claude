@@ -10,6 +10,7 @@ import copy
 import json
 
 import pytest
+from b5_stage_fixtures import with_b5_stages
 
 from src.fundamentals import metric_eligibility_registry as reg
 from src.fundamentals.metric_eligibility_registry_io import (
@@ -352,10 +353,10 @@ def test_batch_runner_forwards_rows_and_reports(tmp_path):
 
     def pipeline(**kwargs):
         seen.update(kwargs)
-        return {"stages": {
+        return with_b5_stages({"stages": {  # B5/D7: the real pipeline always builds both stages
             "eligibility_gate": {"status": "OK", "withheld": ["cfo"], "scoped": [], "not_yet_available": []},
             "normalization": {"normalized": {"metrics": {"cfo": {"status": "WITHHELD", "value": None}}}},
-        }}
+        }})
 
     members = [{"cik": CIK, "ticker": "TST", "universe_type": "WATCHLIST", "membership_status": "ACTIVE",
                 "membership_source": "LEGACY_SEED", "membership_version": "1", "effective_from": "2026-09-21",
@@ -381,7 +382,7 @@ def test_batch_runner_without_rows_keeps_old_note(tmp_path):
 
     def pipeline(**kwargs):
         calls.append(kwargs)
-        return {"stages": {"normalization": {"normalized": {"metrics": {}}}}}
+        return with_b5_stages({"stages": {"normalization": {"normalized": {"metrics": {}}}}})
 
     members = [{"cik": CIK, "ticker": "TST", "universe_type": "WATCHLIST", "membership_status": "ACTIVE",
                 "membership_source": "LEGACY_SEED", "membership_version": "1", "effective_from": "2026-09-21",
