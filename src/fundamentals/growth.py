@@ -121,6 +121,18 @@ def _build_ok_metric(
     return result
 
 
+# B5.1: statuses whose compared pair is known and therefore carries the
+# period metadata. MISSING never gets a pair (only revenue_cagr_3y may carry
+# end_period_end when the latest fiscal year is known).
+_PAIR_PERIOD_STATUSES = frozenset({"OK", "INVALID"})
+_PERIOD_KEYS = (
+    "current_period_end",
+    "previous_period_end",
+    "start_period_end",
+    "end_period_end",
+)
+
+
 def _build_missing_metric(
     metric: str,
     reason: str,
@@ -794,6 +806,10 @@ def _calculate_history_yoy(
             "quarterly",
         ]
 
+    # B5.1: the compared pair is known for OK and INVALID alike, so both
+    # carry the period metadata (metadata only -- value / status / reason /
+    # reason_code are untouched). calculate_*_yoy returns only OK / INVALID.
+    if result["status"] in _PAIR_PERIOD_STATUSES:
         result["current_period_end"] = (
             _record_period_end(latest)
         )
@@ -832,12 +848,17 @@ def _calculate_eps_yoy_same_filing(
     if status != psc.FOUND:
         result = _build_invalid_metric("eps_yoy", reason, "SAME_FILING_COMPARATIVE_UNAVAILABLE")
         result["previous_value_basis"] = psc.BASIS_MISSING
+        # B5.1: the pair is known even though its comparative is not
+        result["current_period_end"] = _record_period_end(latest)
+        result["previous_period_end"] = _record_period_end(previous)
         return result
 
     result = calculate_positive_yoy("eps_yoy", latest["value"], comparative)
 
     if result["status"] == "OK":
         result["source"] = ["historical", "quarterly"]
+
+    if result["status"] in _PAIR_PERIOD_STATUSES:     # B5.1
         result["current_period_end"] = _record_period_end(latest)
         result["previous_period_end"] = _record_period_end(previous)
 
@@ -878,11 +899,17 @@ def _calculate_revenue_cagr(
         )
 
     if previous is None:
-        return _build_missing_metric(
+        result = _build_missing_metric(
             "revenue_cagr_3y",
             "Exact three-year annual revenue history "
             "is not available.",
         )
+        # B5.1: the latest fiscal year is known; only its end is reported
+        # (no start: the FY-3 record does not exist)
+        end = _record_period_end(latest)
+        if end is not None:
+            result["end_period_end"] = end
+        return result
 
     result = calculate_cagr_3y(
         "revenue_cagr_3y",
@@ -897,6 +924,7 @@ def _calculate_revenue_cagr(
             "annual",
         ]
 
+    if result["status"] in _PAIR_PERIOD_STATUSES:     # B5.1 (calculate_cagr_3y: OK / INVALID only)
         result["start_period_end"] = (
             _record_period_end(previous)
         )
@@ -1455,6 +1483,9 @@ def calculate_growth(
             component["stars"] = None
             if basis is not None:                 # STEP 24.6-N: provenance survives the A-2 replacement
                 component["previous_value_basis"] = basis
+            for key in _PERIOD_KEYS:              # B5.1: so does the period metadata of the known pair
+                if key in components[metric_name]:
+                    component[key] = components[metric_name][key]
             components[metric_name] = component
             continue
 

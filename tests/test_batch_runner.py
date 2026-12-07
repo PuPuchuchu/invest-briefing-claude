@@ -369,9 +369,10 @@ def _project_growth(ticker_doc):
         cur, base = (("end_period_end", "start_period_end") if m == "revenue_cagr_3y"
                      else ("current_period_end", "previous_period_end"))
         ok = c["status"] == "OK"
+        held = c["status"] == "WITHHELD"            # B5.1 (§3.3 rev.): periods pass through unless WITHHELD
         out[m] = {"status": c["status"], "value": c.get("value") if ok else None,
                   "reason_code": None if c["status"] in ("OK", "MISSING") else c.get("reason_code"),
-                  "period_end": c.get(cur) if ok else None, "base_period_end": c.get(base) if ok else None}
+                  "period_end": None if held else c.get(cur), "base_period_end": None if held else c.get(base)}
     return out
 
 
@@ -391,7 +392,8 @@ def test_b5_ok_record_key_order_and_projection_matches_ticker_file(tmp_path):
                                 "source": ["historical", "quarterly"],
                                 "current_period_end": "2026-09-27", "previous_period_end": "2025-09-28"}
         comps["eps_yoy"] = {"status": "INVALID", "metric": "eps_yoy", "value": None, "reason": "x",
-                            "reason_code": "SAME_FILING_COMPARATIVE_UNAVAILABLE", "stars": None}
+                            "reason_code": "SAME_FILING_COMPARATIVE_UNAVAILABLE", "stars": None,
+                            "current_period_end": "2026-09-27", "previous_period_end": "2025-09-28"}   # B5.1
         comps["fcf_yoy"] = {"status": "WITHHELD", "value": None, "reason_code": "GOVERNANCE_WITHHELD",
                             "withheld_inputs": ["cfo"], "materialized": True, "original_status": "OK",
                             "set_by": "DEC055_GATE", "reason": "r"}
@@ -405,6 +407,9 @@ def test_b5_ok_record_key_order_and_projection_matches_ticker_file(tmp_path):
         assert list(rec) == _OK_KEYS                          # pre-B5 order kept, two keys appended after quality
         doc = json.loads((out / f"{t}.json").read_text(encoding="utf-8"))
         assert rec["growth"]["components"] == _project_growth(doc)
+        assert (rec["growth"]["components"]["eps_yoy"]["period_end"],                    # B5.1: INVALID keeps periods
+                rec["growth"]["components"]["eps_yoy"]["base_period_end"]) == ("2026-09-27", "2025-09-28")
+        assert rec["growth"]["components"]["fcf_yoy"]["period_end"] is None              # WITHHELD stays null
         assert rec["growth"]["schema_version"] == doc["stages"]["growth"]["growth"]["schema_version"]
         suff = doc["stages"]["data_sufficiency"]["sufficiency"]
         assert rec["data_sufficiency"]["components"] == {
