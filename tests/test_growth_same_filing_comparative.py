@@ -89,7 +89,8 @@ def test_nonpositive_comparative_keeps_existing_code_with_found_basis():
         c = g["components"]["eps_yoy"]
         assert (c["status"], c["reason_code"], c["previous_value_basis"]) == ("INVALID", "NONPOSITIVE_PRIOR_BASE",
                                                                                psc.BASIS_FOUND), v
-        assert "current_period_end" not in c and "source" not in c
+        assert "source" not in c                                       # source stays OK-only
+        assert (c["current_period_end"], c["previous_period_end"]) == ("2026-09-30", "2025-09-30")   # B5.1
         assert g["limitations"]["eps_yoy"] == growth.EPS_LIMITATION_NONPOSITIVE
 
 

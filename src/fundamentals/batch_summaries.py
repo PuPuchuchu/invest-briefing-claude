@@ -126,22 +126,33 @@ def _growth_component(metric: str, comp: dict) -> dict:
             raise SummaryContractError("GROWTH_OK_VALUE_INVALID", metric)
         if code is not None:
             raise SummaryContractError("GROWTH_REASON_UNREGISTERED", metric)
-        cur, base = _PERIOD_FIELDS[metric]
         out["value"] = value
-        out["period_end"] = _date_or_none(comp.get(cur), metric, cur)
-        out["base_period_end"] = _date_or_none(comp.get(base), metric, base)
+        _copy_periods(out, comp, metric)
         return out
     if comp.get("value") is not None:
         raise SummaryContractError("GROWTH_NON_OK_HAS_VALUE", metric)
     if status == "MISSING":
         if code is not None:
             raise SummaryContractError("GROWTH_REASON_UNREGISTERED", metric)
+        _copy_periods(out, comp, metric)
         return out
     # INVALID
     if code not in GROWTH_REASON_CODES:
         raise SummaryContractError("GROWTH_REASON_UNREGISTERED", metric)
     out["reason_code"] = code
+    _copy_periods(out, comp, metric)
     return out
+
+
+def _copy_periods(out: dict, comp: dict, metric: str) -> None:
+    """B5.1 (contract §3.3 rev.): period metadata is passed through whenever
+    the Growth stage provides it, regardless of the calculation status. Never
+    called for WITHHELD (its periods stay None). Same check as before
+    (_date_or_none): an absent / None field is None, a present one must be a
+    string, else SummaryContractError."""
+    cur, base = _PERIOD_FIELDS[metric]
+    out["period_end"] = _date_or_none(comp.get(cur), metric, cur)
+    out["base_period_end"] = _date_or_none(comp.get(base), metric, base)
 
 
 def _sufficiency_component(metric: str, comp: dict) -> dict:

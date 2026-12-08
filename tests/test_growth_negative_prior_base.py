@@ -108,7 +108,9 @@ def test_negative_prior_operating_income_in_calculate_growth(opinc):
     g = run(history(opinc=opinc))
     c = g["components"]["operating_income_yoy"]
     assert (c["status"], c["reason_code"], c["value"], c["stars"]) == ("INVALID", "NONPOSITIVE_PRIOR_BASE", None, None)
-    assert "source" not in c and "current_period_end" not in c        # OK-only metadata, as for every INVALID
+    assert "source" not in c                                           # source stays OK-only
+    # B5.1: the compared pair is known, so INVALID carries the same period metadata as OK
+    assert (c["current_period_end"], c["previous_period_end"]) == ("2026-09-30", "2025-09-30")
     assert g["limitations"]["operating_income_yoy"] == LIMITATION
     assert "revenue_yoy" not in g["limitations"]
     # revenue, eps, fcf valid; CAGR has no annual history here; operating income excluded and re-normalised
