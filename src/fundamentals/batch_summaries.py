@@ -31,6 +31,7 @@ import math
 from typing import Any
 
 from src.fundamentals.data_sufficiency import REASON_CODES as SUFFICIENCY_REASON_CODES
+from src.fundamentals.data_sufficiency import HISTORY_GAP_REASON_CODES
 from src.fundamentals.growth import GROWTH_METRICS, GROWTH_REASON_CODES
 
 # Mirrors metric_eligibility_registry.STATUS_WITHHELD and its
@@ -165,7 +166,7 @@ def _sufficiency_component(metric: str, comp: dict) -> dict:
     allowed = {
         "OK": {None},
         "INVALID": {None},
-        "MISSING": set(SUFFICIENCY_REASON_CODES),
+        "MISSING": set(SUFFICIENCY_REASON_CODES) | set(HISTORY_GAP_REASON_CODES),
         STATUS_WITHHELD: {REASON_GOVERNANCE_WITHHELD},
     }[status]
     if code not in allowed:

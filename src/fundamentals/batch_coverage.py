@@ -299,6 +299,8 @@ def build_coverage(
         "stage_error_count": 0,
         "stage_error_tickers": [],
     }
+    # B-2 HGD_V1: diagnosed == sum(by_rule.values()); 6 keys always present
+    history_gap = {"diagnosed": 0, "by_rule": {r: 0 for r in ("R1", "R2", "R3", "R4", "R5", "ERROR")}}
     for ticker, _ct, result in evaluated:
         if result is None:
             continue
@@ -316,6 +318,13 @@ def build_coverage(
                 _inc(growth_aggregate, agg.get("status") or KEY_ABSENT)
                 for comp in agg.get("withheld_components") or []:
                     _inc(withheld_components, comp)
+        hgd = ((stages.get("data_sufficiency") or {}).get("history_gap_diagnostics") or {}).get("revenue_cagr_3y")
+        if isinstance(hgd, dict):
+            rule = (hgd.get("classification") or {}).get("rule")
+            if rule not in history_gap["by_rule"]:
+                raise ValueError("HISTORY_GAP_RULE_UNREGISTERED")
+            history_gap["by_rule"][rule] += 1
+            history_gap["diagnosed"] += 1
         suff = (stages.get("data_sufficiency") or {}).get("sufficiency")
         if isinstance(suff, dict):
             for name, item in suff.items():
@@ -379,6 +388,7 @@ def build_coverage(
             "withheld_component_counts": withheld_components,
         },
         "data_sufficiency": sufficiency,
+        "history_gap_diagnostics": history_gap,
         "debt_tiers": {"total_debt_including_finance_leases": debt_tier2},
         "quality": dict(quality, stage_error_tickers=sorted(quality["stage_error_tickers"])),
         "notes": [
