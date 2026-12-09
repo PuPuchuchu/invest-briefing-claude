@@ -4,8 +4,10 @@ Massive (formerly Polygon.io) Stocks Basic provider for src/price.
 Documented basis (read 2026-11-26/27, see P3 v4 design docs):
   * Custom bars  GET /v2/aggs/ticker/{t}/range/1/day/{from}/{to}
       adjusted=true -> split-adjusted; adjusted=false -> raw. `t` is the
-      Unix ms start of the aggregate window (ET-based). Bars only on days
-      with trades.
+      Unix ms start of the aggregate window: 00:00 ET of the bar's date
+      before 2026-12-07, 21:00 ET of the previous evening from then on
+      (23/5 change) -- see massive_trade_date(). Bars only on days with
+      trades.
   * Splits       GET /stocks/v1/splits  (execution_date = first
       post-split session; split_from / split_to; adjustment_type in
       forward_split / reverse_split / stock_dividend)
@@ -61,7 +63,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Callable, Iterable, Optional, Protocol
 
-from src.price.calendar import NY_TZ
+from src.price.calendar import NY_TZ, TradingCalendar
 from src.price.provider import PriceDataProvider, ProviderError
 from src.price.schema import (
     ActionType,
@@ -95,6 +97,18 @@ REDIRECT_REFUSED = "REDIRECT_REFUSED"
 BAR_STATUSES = ("OK", "DELAYED")
 SPLIT_STATUSES = ("OK",)
 _COUNT_FIELDS = ("resultsCount", "count", "queryCount")
+
+# Massive 23/5 daily-bar timestamp convention (see massive_trade_date).
+MASSIVE_2100_CUTOVER = date(2026, 12, 7)
+DATE_RULE_OLD = "OLD_MIDNIGHT"
+DATE_RULE_NEW = "NEW_2100_PRIOR"
+DATE_RULES = (DATE_RULE_OLD, DATE_RULE_NEW)
+TRADE_DATE_OFF_RULE = "TRADE_DATE_OFF_RULE"
+TRADE_DATE_RULE_BOUNDARY = "TRADE_DATE_RULE_BOUNDARY"
+TRADE_DATE_CALENDAR_RANGE = "TRADE_DATE_CALENDAR_RANGE"
+TRADE_DATE_NON_TRADING_DAY = "TRADE_DATE_NON_TRADING_DAY"
+TRADE_DATE_FAILURES = (TRADE_DATE_OFF_RULE, TRADE_DATE_RULE_BOUNDARY,
+                       TRADE_DATE_CALENDAR_RANGE, TRADE_DATE_NON_TRADING_DAY)
 
 _ACTION = {
     "forward_split": ActionType.FORWARD_SPLIT,
@@ -184,18 +198,73 @@ def describe_page(data: dict) -> dict:
     }
 
 
-def bar_session_date(t_ms: object) -> date:
-    """Unix ms (window start, ET-based) -> US/Eastern calendar date."""
-    ms = _to_decimal(t_ms, "TIMESTAMP")
-    ts = datetime.fromtimestamp(float(ms) / 1000.0, tz=timezone.utc)
-    return ts.astimezone(NY_TZ).date()
+def _timestamp_ms(t_ms: object) -> int:
+    """Strict UTC Unix milliseconds: an integer (or an integral Decimal), > 0."""
+    if t_ms is None:
+        raise ProviderError(MALFORMED_RESPONSE + ":TIMESTAMP_MISSING")
+    if isinstance(t_ms, bool) or not isinstance(t_ms, (int, Decimal)):
+        raise ProviderError(MALFORMED_RESPONSE + ":TIMESTAMP_TYPE")
+    if isinstance(t_ms, Decimal):
+        if not t_ms.is_finite() or t_ms != t_ms.to_integral_value():
+            raise ProviderError(MALFORMED_RESPONSE + ":TIMESTAMP_VALUE")
+        t_ms = int(t_ms)
+    if t_ms <= 0:
+        raise ProviderError(MALFORMED_RESPONSE + ":TIMESTAMP_VALUE")
+    return t_ms
+
+
+def massive_trade_date(t_ms: object, *, calendar: TradingCalendar) -> tuple[date, str]:
+    """Massive daily-bar `t` (UTC Unix ms, start of the aggregate window) ->
+    (trading date, rule name). Massive 23/5 change (custom-bars docs, read
+    2026-12-09): from 2026-12-07 a daily bar's `t` is 9:00 PM ET on the evening
+    before its date; earlier bars keep 00:00 ET of their date. Exactly two
+    shapes are accepted, compared to the millisecond in America/New_York:
+
+      OLD_MIDNIGHT    00:00:00.000 ET and that date <  MASSIVE_2100_CUTOVER
+      NEW_2100_PRIOR  21:00:00.000 ET and (that date + 1 calendar day) >= cutover
+
+    The result must lie inside the calendar's known coverage and be a trading
+    day of the project calendar. Anything else raises ProviderError
+    (MALFORMED_RESPONSE:TRADE_DATE_*): no fixed-offset shortcut, no guessing."""
+    ms = _timestamp_ms(t_ms)
+    sec, milli = divmod(ms, 1000)
+    try:
+        local = datetime.fromtimestamp(sec, tz=timezone.utc).astimezone(NY_TZ)
+    except (OverflowError, OSError, ValueError):
+        raise ProviderError(MALFORMED_RESPONSE + ":TIMESTAMP_VALUE") from None
+    clock = (local.hour, local.minute, local.second, local.microsecond, milli)
+    if clock == (0, 0, 0, 0, 0):
+        rule, trade = DATE_RULE_OLD, local.date()
+        if trade >= MASSIVE_2100_CUTOVER:
+            raise ProviderError(MALFORMED_RESPONSE + ":" + TRADE_DATE_RULE_BOUNDARY)
+    elif clock == (21, 0, 0, 0, 0):
+        rule, trade = DATE_RULE_NEW, local.date() + timedelta(days=1)
+        if trade < MASSIVE_2100_CUTOVER:
+            raise ProviderError(MALFORMED_RESPONSE + ":" + TRADE_DATE_RULE_BOUNDARY)
+    else:
+        raise ProviderError(MALFORMED_RESPONSE + ":" + TRADE_DATE_OFF_RULE)
+    if not calendar.covers(trade):
+        raise ProviderError(MALFORMED_RESPONSE + ":" + TRADE_DATE_CALENDAR_RANGE)
+    if not calendar.is_trading_day(trade):
+        raise ProviderError(MALFORMED_RESPONSE + ":" + TRADE_DATE_NON_TRADING_DAY)
+    return trade, rule
+
+
+def trade_date_failure_reason(reason: object) -> Optional[str]:
+    """The TRADE_DATE_* code of a ProviderError reason, else None."""
+    if isinstance(reason, str) and reason.startswith(MALFORMED_RESPONSE + ":"):
+        code = reason[len(MALFORMED_RESPONSE) + 1:]
+        if code in TRADE_DATE_FAILURES:
+            return code
+    return None
 
 
 class MassivePriceProvider(PriceDataProvider):
     provider_id = PROVIDER_ID
     schema_version = ADAPTER_SCHEMA_VERSION
 
-    def __init__(self, *, as_of: date, auth_mode: str = "PROXY",
+    def __init__(self, *, as_of: date, calendar: TradingCalendar,
+                 auth_mode: str = "PROXY",
                  key_env_var: str = "MASSIVE_API_KEY",
                  transport: Transport = urllib_transport,
                  clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
@@ -205,7 +274,15 @@ class MassivePriceProvider(PriceDataProvider):
                  base_url: str = BASE_URL) -> None:
         if auth_mode not in ("PROXY", "ENV"):
             raise ValueError("AUTH_MODE")
+        if not isinstance(calendar, TradingCalendar):
+            raise TypeError("CALENDAR")
         self._as_of = as_of
+        self._calendar = calendar
+        # Bars normalized per rule, over every bar response that completed
+        # normalization (both bases count); a failing response adds nothing.
+        self.date_rule_counts = {r: 0 for r in DATE_RULES}
+        # Latest actual_start over non-empty bar responses (lookback check).
+        self.max_actual_start: Optional[date] = None
         self._auth_mode = auth_mode
         self._key_env_var = key_env_var
         self._transport = transport
@@ -335,11 +412,15 @@ class MassivePriceProvider(PriceDataProvider):
                        rows: list[dict], complete: bool) -> PriceSeriesResponse:
         retrieved = self._clock()
         bars = []
+        rule_counts = {r: 0 for r in DATE_RULES}
         try:
             for r in rows:
-                d = bar_session_date(r.get("t"))
+                # every row is normalized (and may fail closed), even one the
+                # window filter below drops: one bad bar fails the ticker.
+                d, rule = massive_trade_date(r.get("t"), calendar=self._calendar)
                 if d < start or d > end:
                     continue
+                rule_counts[rule] += 1
                 bars.append(NormalizedBar(
                     date=d, open=_to_decimal(r.get("o"), "OPEN"),
                     high=_to_decimal(r.get("h"), "HIGH"),
@@ -351,6 +432,10 @@ class MassivePriceProvider(PriceDataProvider):
             validate_series(bars_t, as_of=end)
         except PriceDataValidationError as exc:
             raise ProviderError(MALFORMED_RESPONSE + ":" + exc.reason) from None
+        for k, n in rule_counts.items():
+            self.date_rule_counts[k] += n
+        if bars_t and (self.max_actual_start is None or bars_t[0].date > self.max_actual_start):
+            self.max_actual_start = bars_t[0].date
         return PriceSeriesResponse(
             symbol=symbol, basis=basis, requested_start=start, requested_end=end,
             actual_start=bars_t[0].date if bars_t else None,
