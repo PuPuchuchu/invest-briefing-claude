@@ -414,3 +414,25 @@ def test_g4_internal_function_bodies_unchanged():
     for name, digest in expected.items():
         src = inspect.getsource(getattr(growth_module, name))
         assert hashlib.sha256(src.encode()).hexdigest() == digest
+
+
+# ------------------------------------ R1_PARTIAL boundary (v2.4.3 errata)
+def test_r1_partial_non_10k_form_in_target_period():
+    """(a) target year also carried by a non-10-K-family filing (S-1), beyond 365 days:
+    R1 is not met, so R5 with reason R1_PARTIAL -- never a reasonless R5 (ERROR)."""
+    rows = chain_rows() + comparatives(2024, [2022]) + [obs(2022, "2024-05-01", 2024, form="S-1")]
+    b = run(cf({SEL: rows}))
+    assert cls(b)["rule"] == "R5" and cls(b)["reason"] == "R1_PARTIAL"
+    assert cls(b)["secondary_reasons"] == []
+
+
+def test_r1_partial_is_secondary_when_target_fy_invalid():
+    """(b) a 10-K target-period observation with an invalid fy: the required-field gate is the
+    representative reason; R1_PARTIAL is collected as a secondary reason."""
+    rows = chain_rows() + comparatives(2024, [2022])
+    target = [r for r in rows if r["end"] == "2022-12-31"][0]
+    target["fy"] = "2024"
+    b = run(cf({SEL: rows}))
+    assert cls(b)["rule"] == "R5" and cls(b)["reason"] == "REQUIRED_FIELD_MISSING"
+    assert "R1_PARTIAL" in cls(b)["secondary_reasons"]
+    assert b["evidence"]["field_defects"]["malformed_fields"]["fy"] == 1
