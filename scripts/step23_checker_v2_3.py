@@ -1,5 +1,16 @@
 """STEP 23 Checker v2.9 (read-only): DEC055 gate materialization + same-date batch pair comparison.
 
+v2.13 (B-2 HGD_V1 history-gap diagnostic): expected_patch migration B2_HGD_V1_HISTORY_GAP -- adds the
+/stages/data_sufficiency/history_gap_diagnostics/revenue_cagr_3y block (add only; grammar generated from an exact
+schema with list limits and registered empty containers), replaces revenue_cagr_3y's reason_code (replace only),
+adds coverage /history_gap_diagnostics (add only), moves individual coverage revenue_cagr_3y by_reason_code counters
+(never the parent object) and the summary.json reason mirror. Per-leaf ops (op_rules). Governed tickers: the block
+may be added; the reason code only when revenue is not withheld. New check group H (emitted only when a run carries
+HGD output, so a pre-B2 pair prints v2.12's lines): H0 exact block schema + classification invariants, H1 block =>
+MISSING (withheld revenue: WITHHELD), H2 reason = code of the rule (CONCEPT_NOT_FOUND / WITHHELD keep precedence),
+H3 no diagnostic code without a block, H4 BASE -> NEW transitions (migration pair), H5 coverage block recompute with
+ERROR separate, H6 coverage counter deltas = ticker transitions. Production code is never imported.
+
 v2.12 (F5, SEC fy-label collision): expected_patch migration F5_FY_LABEL_COLLISION -- a recovered latest quarter may
 move the four quarterly YoY components (revenue / operating income / EPS / FCF: status, value, stars, reason, reason
 code, periods, source, EPS previous_value_basis), the Growth aggregate, warnings, limitations, their data-sufficiency
@@ -66,7 +77,20 @@ from __future__ import annotations
 import argparse, ast, copy, hashlib, json, math, os, re, stat, sys, traceback, zipfile
 from datetime import date, timedelta
 
-VERSION = "checker_v2.12"
+VERSION = "checker_v2.13"
+
+
+def pkey(k) -> str:
+    """v2.13: one object key as a path token, RFC 6901 style ("~" -> "~0", "/" -> "~1"). A key holding "/" (HGD_V1's
+    transition_signal_count "10-KT/A") would otherwise read as a parent/child pair. Keys without "~" or "/" -- every
+    key before v2.13 -- are unchanged, so earlier paths, profiles and outputs are byte-identical."""
+    return str(k).replace("~", "~0").replace("/", "~1")
+
+
+def punkey(t: str) -> str:
+    return t.replace("~1", "/").replace("~0", "~")
+
+
 # ---------------------------------------------------------------- policy constants
 # Copied from the production registry below; M1 compares them with the checkout by static parsing.
 MAPPING_SOURCE = {"file": "src/fundamentals/metric_eligibility_registry.py",
@@ -204,6 +228,9 @@ def governed_entry_problem(migration_id, path, withheld) -> str | None:
     """None if a governed ticker may carry this expected_patch entry (v2.6), else the reason (fail closed).
     v2.9: a migration listed in GOVERNED_PATCH_STAGE allows exactly the leaves of its own new stage (P2: the Quality
     stage); what those leaves may contain on a governed ticker is checked independently by Q5 (Q-LEAK)."""
+    extra = GOVERNED_PATCH_EXTRA_PREFIX.get(migration_id) if isinstance(migration_id, str) else None
+    if extra is not None and (path == extra or path.startswith(extra + "/") or path.startswith(extra + "[")):
+        return None                       # v2.13: the HGD block (content checked by H0 and the F2 leak scan)
     stage_prefix = GOVERNED_PATCH_STAGE.get(migration_id) if isinstance(migration_id, str) else None
     if stage_prefix is not None:
         if path.startswith(stage_prefix): return None
@@ -409,6 +436,235 @@ PATCH_MIGRATIONS[F5_MIGRATION] = {
         r"|^/data_sufficiency/" + _F5Q + r"/by_calculation_status/" + _F5_STATUS + r"$"
         r"|^/data_sufficiency/" + _F5Q + r"/by_reason_code(/" + _F5_SUFF_CODES + r")?$"),
 }
+# ---------------------------------------------------------------- v2.13 B-2 HGD_V1 history-gap diagnostic
+# Design v2.4.2 + v2.4.3 errata; post-PR43 next-steps §3 + GPT review (2026-12-09). Production adds, for a ticker whose
+# revenue_cagr_3y is MISSING with only an end period, /stages/data_sufficiency/history_gap_diagnostics/revenue_cagr_3y
+# (the block) and replaces an INSUFFICIENT_HISTORY reason_code with the rule's code (R1 COMPARATIVE_ONLY, R2
+# TAG_DISCONTINUITY, R3 keeps INSUFFICIENT_HISTORY, R4/R5/ERROR HISTORY_GAP_UNRESOLVED); CONCEPT_NOT_FOUND and the
+# governance WITHHELD relabel keep precedence. coverage.json gains /history_gap_diagnostics {diagnosed, by_rule}.
+# Every constant below is an independent copy of the design; production code is never imported.
+HGD_MIGRATION = "B2_HGD_V1_HISTORY_GAP"
+HGD_METRIC = "revenue_cagr_3y"
+HGD_STAGE_KEY = "history_gap_diagnostics"
+HGD_PREFIX = "/stages/data_sufficiency/history_gap_diagnostics/revenue_cagr_3y"
+HGD_REASON_LEAF = "/stages/data_sufficiency/sufficiency/revenue_cagr_3y/reason_code"
+HGD_VERSION = "HGD_V1"
+HGD_RULES = ("R1", "R2", "R3", "R4", "R5", "ERROR")
+HGD_CODE_BY_RULE = {"R1": "COMPARATIVE_ONLY", "R2": "TAG_DISCONTINUITY", "R3": "INSUFFICIENT_HISTORY",
+                    "R4": "HISTORY_GAP_UNRESOLVED", "R5": "HISTORY_GAP_UNRESOLVED", "ERROR": "HISTORY_GAP_UNRESOLVED"}
+HGD_NEW_CODES = frozenset({"COMPARATIVE_ONLY", "TAG_DISCONTINUITY", "HISTORY_GAP_UNRESOLVED"})
+HGD_INSUFFICIENT = "INSUFFICIENT_HISTORY"
+HGD_KEEP_CODES = frozenset({"CONCEPT_NOT_FOUND"})          # never replaced by a diagnostic code
+HGD_REASONS = ("OUT_OF_SCOPE_FOREIGN_ISSUER_FORMS", "REQUIRED_FIELD_MISSING", "TRANSITION_SIGNAL_PRESENT", "FY_ZERO_DAY_GAP",
+               "FY_BASIS_UNVERIFIED", "TARGET_PERIOD_AMBIGUOUS", "AMENDMENT_IN_TARGET", "SELECTED_TARGET_NON_REPRESENTATIVE",
+               "R1_PARTIAL", "ALTERNATIVE_VALUE_CONFLICT", "NO_ALTERNATIVE_ACCEPTED", "R3_INCONCLUSIVE", "R3_FOUND")
+HGD_DETAIL_KIND = {"LATEST_ORIGINAL_NOT_FOUND": "INFORMATION_GAP", "LATEST_FY_MULTIPLE": "CHECK_FAILED",
+                   "LATEST_FY_INVALID": "CHECK_FAILED", "PIPELINE_FY_UNAVAILABLE": "INFORMATION_GAP",
+                   "PIPELINE_FY_MISMATCH": "CHECK_FAILED", "TARGET_PERIOD_MULTIPLE": "CHECK_FAILED",
+                   "TRANSITION_SIGNAL": "SIGNAL", "ZERO_DAY_GAP": "SIGNAL", "AMBIGUOUS": "CHECK_FAILED",
+                   "BROKEN_NO_CANDIDATE": "CHECK_FAILED", "BROKEN_P0_OUTSIDE_WINDOW": "CHECK_FAILED",
+                   "BROKEN_DATE_DIFF": "CHECK_FAILED", "P0_NOT_TARGET_PERIOD": "CHECK_FAILED"}
+HGD_CHAIN_STATUS = ("PASS", "AMBIGUOUS", "ZERO_DAY_GAP", "BROKEN_NO_CANDIDATE", "BROKEN_P0_OUTSIDE_WINDOW", "BROKEN_DATE_DIFF",
+                    "TRANSITION_FILING_FOUND")
+HGD_CROSS_STATUS = ("NOT_COMPARED_IDENTITY_UNESTABLISHED", "NOT_COMPARABLE", "NOT_DETERMINABLE_MULTIVALUE", "CONFLICT", "MATCH")
+HGD_ALT_TAGS = tuple(f"us-gaap:{t}" for t in ("Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax",
+                                              "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueNet"))
+HGD_ALT_REJECT = ("NO_TARGET_FRP", "NAMESPACE_MISMATCH", "ALT_TARGET_NOT_QUALIFIED", "ALT_OVERLAP_NOT_CONTINUOUS",
+                  "ALT_SELECTED_BASIS_NOT_FY_PERIOD", "ALT_FY_CHAIN_P0_NOT_TARGET") + tuple(
+                  "ALT_FY_CHAIN_" + s for s in HGD_CHAIN_STATUS if s != "PASS")
+HGD_FIELDS = ("form", "start", "end", "filed", "fp", "fy")
+HGD_CAUSES = ("end_missing", "end_null", "end_malformed", "start_null", "start_malformed", "filed_unverifiable")
+HGD_OBS_LIMIT, HGD_LIST_LIMIT = 10, 5
+HGD_ERROR_CLASS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,99}$")
+
+# Mini schema: ("str"|"int"|"bool"|"date"|"raw"|"accn"|"error_class",) scalars (raw = any finite JSON scalar); ("enum", values); ("null", inner) = inner or
+# None; ("list", inner, maxlen); ("obj", {key: spec}) exact keys; ("map", keys, inner) = any subset of `keys`.
+_S, _I, _B, _DT, _R = ("str",), ("int",), ("bool",), ("date",), ("raw",)
+_N = lambda x: ("null", x)
+_E = lambda *v: ("enum", tuple(v))
+_HGD_FAILURE = ("obj", {"kind": _E(*HGD_CHAIN_STATUS[1:]), "step": _N(_I), "expected_end": _N(_DT),
+                        "candidate_starts": ("list", _DT, HGD_LIST_LIMIT), "candidate_start_count": _I,
+                        "candidate_starts_truncated": _B})
+HGD_EVIDENCE = ("obj", {
+    "latest_period_end": _DT,
+    "target_window": ("obj", {"from": _DT, "to": _DT}),
+    "selected_state": _E("S_FRP", "S_NONREP", "S_NONE"),
+    "foreign_gate": _B,
+    "field_defects": ("obj", {"missing_fields": ("map", HGD_FIELDS, _I), "malformed_fields": ("map", HGD_FIELDS, _I),
+                              "defect_observation_count": _I, "pit_unverifiable": _I}),
+    "fiscal_year_basis": ("obj", {"latest_fy": _N(_I), "target_fy": _N(_I), "pipeline_latest_fy": _N(_I),
+                                  "checks": ("obj", {k: _N(_B) for k in ("F1", "F2", "F3", "F4", "F5")}),
+                                  "failed_checks": ("list", ("obj", {"check": _E("F1", "F2", "F3", "F4", "F5"),
+                                                                    "detail_code": _E(*HGD_DETAIL_KIND),
+                                                                    "kind": _E("INFORMATION_GAP", "CHECK_FAILED", "SIGNAL")}), 5)}),
+    "fy_chain": _N(("obj", {"tags": ("list", _S, 1), "status": _E(*HGD_CHAIN_STATUS),
+                            "periods": ("list", ("obj", {"start": _DT, "end": _DT, "source_tags": ("list", _S, 1)}), 4),
+                            "failure": _N(_HGD_FAILURE)})),
+    "transition_signal_count": ("obj", {"10-KT": _I, "10-KT/A": _I}),
+    "amendment_signal_count": _I,
+    "amendment_signal_group_count": _I,
+    "selected_tag": ("obj", {"namespace": _S, "tag": _S, "unit": _S}),
+    "target_period": _N(("obj", {"start": _DT, "end": _DT})),
+    # raw SEC metadata passed through as filed (a defective required field may be null / malformed: R5
+    # REQUIRED_FIELD_MISSING shows it) -> any finite JSON scalar; never an amount key (the object's keys are exact).
+    # accn stays strict: T0 already requires every accn in a ticker file to be an SEC accession or null.
+    "target_observations": ("list", ("obj", {"start": _R, "end": _R, "filed": _R, "form": _R, "fy": _R,
+                                             "fp": _R, "accn": _N(("accn",)),
+                                             "filing_window": _E("within_365d", "beyond_365d")}), HGD_OBS_LIMIT),
+    "observation_count": _I,
+    "observations_truncated": _B,
+    "alternative_tags": ("list", ("obj", {"tag": _E(*HGD_ALT_TAGS), "unit": _S, "target_period_count": _I,
+                                          "target_group": _N(("obj", {"observation_count": _I, "distinct_value_count": _N(_I),
+                                                                      "has_within_365d": _B})),
+                                          "overlap_groups": _N(("obj", {"match": _I, "mismatch": _I, "not_comparable": _I})),
+                                          "qualified_individually": _B, "accepted": _B,
+                                          "rejected_reason": _N(_E(*HGD_ALT_REJECT))}), len(HGD_ALT_TAGS)),
+    "also_qualified": ("list", _E(*HGD_ALT_TAGS), len(HGD_ALT_TAGS) - 1),
+    "cross_alternative_checks": ("list", ("obj", {"pair": ("list", _E(*HGD_ALT_TAGS), 2), "status": _E(*HGD_CROSS_STATUS),
+                                                  "identity_basis": _N(_S)}), 6),
+    "identity_table_version": _S,
+    "identity_block_reason": _N(_E("IDENTITY_PAIR_NOT_COMPARABLE", "IDENTITY_PAIR_MULTIVALUE")),
+    "full_scan": _N(("obj", {"result": _E("FOUND", "INCONCLUSIVE", "NONE_FOUND"), "matched_group_count": _I,
+                             "matched_tag_count": _I, "matched_unit_count": _I,
+                             "matched_unit_strings": ("list", _S, HGD_LIST_LIMIT), "matched_unit_strings_truncated": _B,
+                             "inconclusive_observation_count": _I,
+                             "inconclusive_causes": ("obj", {c: _I for c in HGD_CAUSES}),
+                             "governance_exclusion": _E("NOT_APPLIED"), "governance_exclusion_complete": _N(_B),
+                             "excluded_tag_match_count": _N(_I)})),
+    "collected_reasons": ("list", _E(*HGD_REASONS), len(HGD_REASONS)),
+    "error_class": _E(None),
+})
+HGD_ERROR_EVIDENCE = ("obj", {"error_class": ("error_class",)})
+HGD_CLASSIFICATION = ("obj", {"code": _E(*sorted(set(HGD_CODE_BY_RULE.values()))), "rule": _E(*HGD_RULES),
+                              "reason": _N(_E(*HGD_REASONS)), "secondary_reasons": ("list", _E(*HGD_REASONS), len(HGD_REASONS) - 1)})
+HGD_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+HGD_ACCN_RE = re.compile(r"^\d{10}-\d{2}-\d{6}$")
+
+
+def hgd_schema_problems(v, spec, path="") -> list[str]:
+    """Exact structural check of one value against a mini schema (extra / missing keys, types, enums, list limits)."""
+    kind = spec[0]
+    if kind == "null":
+        return [] if v is None else hgd_schema_problems(v, spec[1], path)
+    if kind == "enum":
+        return [] if any(v is x or (type(v) is type(x) and v == x) for x in spec[1]) else [f"{path}: value not in the registered set"]
+    if kind == "str":
+        return [] if isinstance(v, str) else [f"{path}: not a string"]
+    if kind == "int":
+        return [] if type(v) is int and v >= 0 else [f"{path}: not a non-negative integer"]
+    if kind == "bool":
+        return [] if isinstance(v, bool) else [f"{path}: not a boolean"]
+    if kind == "date":
+        if not (isinstance(v, str) and HGD_DATE_RE.fullmatch(v)): return [f"{path}: not a YYYY-MM-DD date"]
+        try: date.fromisoformat(v)
+        except ValueError: return [f"{path}: not a calendar date"]
+        return []
+    if kind == "raw":
+        ok = v is None or isinstance(v, (str, bool, int)) or (isinstance(v, float) and math.isfinite(v))
+        return [] if ok else [f"{path}: not a JSON scalar"]
+    if kind == "accn":
+        return [] if isinstance(v, str) and HGD_ACCN_RE.fullmatch(v) else [f"{path}: not an accession number"]
+    if kind == "error_class":
+        return [] if isinstance(v, str) and HGD_ERROR_CLASS_RE.fullmatch(v) else [f"{path}: not an exception class name"]
+    if kind == "list":
+        if not isinstance(v, list): return [f"{path}: not a list"]
+        if len(v) > spec[2]: return [f"{path}: more than {spec[2]} item(s)"]
+        out = []
+        for i, x in enumerate(v): out += hgd_schema_problems(x, spec[1], f"{path}[{i}]")
+        return out
+    if kind == "obj":
+        if not isinstance(v, dict): return [f"{path}: not an object"]
+        out = [f"{path}: unexpected key(s) {sorted(set(v) - set(spec[1]))}"] if set(v) - set(spec[1]) else []
+        if set(spec[1]) - set(v): out.append(f"{path}: missing key(s) {sorted(set(spec[1]) - set(v))}")
+        for k in spec[1]:
+            if k in v: out += hgd_schema_problems(v[k], spec[1][k], f"{path}/{k}")
+        return out
+    if kind == "map":
+        if not isinstance(v, dict): return [f"{path}: not an object"]
+        out = [f"{path}: unexpected key(s) {sorted(set(v) - set(spec[1]))}"] if set(v) - set(spec[1]) else []
+        for k, x in v.items():
+            if k in spec[1]: out += hgd_schema_problems(x, spec[2], f"{path}/{k}")
+        return out
+    raise ValueError("unknown schema kind")
+
+
+def hgd_block_problems(block) -> list[str]:
+    """H0: one block = schema + the classification invariants of design §11 (code by rule; R5 carries its reasons in
+    REASON_PRIORITY order and they equal evidence.collected_reasons; other rules carry none; ERROR has the class-only
+    evidence)."""
+    if not isinstance(block, dict): return ["block is not an object"]
+    p = []
+    if set(block) != {"diagnostic_version", "classification", "evidence"}:
+        return [f"block keys must be exactly diagnostic_version/classification/evidence, got {sorted(block)}"]
+    if block["diagnostic_version"] != HGD_VERSION: p.append("diagnostic_version is not HGD_V1")
+    c = block["classification"]
+    p += hgd_schema_problems(c, HGD_CLASSIFICATION, "/classification")
+    if p: return p
+    rule = c["rule"]
+    p += hgd_schema_problems(block["evidence"], HGD_ERROR_EVIDENCE if rule == "ERROR" else HGD_EVIDENCE, "/evidence")
+    if c["code"] != HGD_CODE_BY_RULE[rule]: p.append(f"code {c['code']} does not belong to rule {rule}")
+    reasons = ([c["reason"]] if c["reason"] is not None else []) + list(c["secondary_reasons"])
+    if rule == "R5":
+        if c["reason"] is None: p.append("R5 without a reason")
+        if reasons != sorted(reasons, key=HGD_REASONS.index) or len(set(reasons)) != len(reasons):
+            p.append("R5 reasons are not unique and in priority order")
+        if not p and reasons != block["evidence"]["collected_reasons"]:
+            p.append("R5 reasons differ from evidence.collected_reasons")
+    elif reasons:
+        p.append(f"{rule} must not carry reasons")
+    return p
+
+
+def _hgd_paths(spec, toks=()) -> list:
+    """Every flat() leaf a value of this schema can produce: (tokens, leaf kind), tokens = ("k", key) / ("i", maxlen)."""
+    kind = spec[0]
+    if kind == "null":
+        return [(toks, "scalar")] + [x for x in _hgd_paths(spec[1], toks) if x != (toks, "scalar")]
+    if kind == "list":
+        return [(toks, "list")] + _hgd_paths(spec[1], toks + (("i", spec[2]),))
+    if kind == "obj":
+        return [x for k, s in spec[1].items() for x in _hgd_paths(s, toks + (("k", k),))]
+    if kind == "map":
+        return [(toks, "map")] + [x for k in spec[1] for x in _hgd_paths(spec[2], toks + (("k", k),))]
+    return [(toks, "scalar")]
+
+
+def _hgd_tok_rx(toks) -> str:
+    return "".join("/" + re.escape(pkey(v)) if t == "k" else r"\[(" + "|".join(str(i) for i in range(v)) + r")\]" for t, v in toks)
+
+
+def _hgd_grammar() -> dict:
+    block = [(HGD_PREFIX + _hgd_tok_rx(t), k) for spec in (("obj", {"diagnostic_version": _E(HGD_VERSION),
+                                                                   "classification": HGD_CLASSIFICATION}),)
+             for t, k in _hgd_paths(spec)]
+    block += [(HGD_PREFIX + "/evidence" + _hgd_tok_rx(t), k) for spec in (HGD_EVIDENCE, HGD_ERROR_EVIDENCE)
+              for t, k in _hgd_paths(spec)]
+    ticker = sorted({rx for rx, _k in block}) + [re.escape(HGD_REASON_LEAF)]
+    codes = sorted(HGD_NEW_CODES | {HGD_INSUFFICIENT})
+    cov_hgd = [r"/history_gap_diagnostics/diagnosed", r"/history_gap_diagnostics/by_rule/" + _alt(HGD_RULES)]
+    cov_suff = [r"/data_sufficiency/revenue_cagr_3y/by_reason_code/" + _alt(codes)]
+    summ = [r"/records\[\d+\]/data_sufficiency/components/revenue_cagr_3y/reason_code"]
+    comp = lambda parts: re.compile("|".join(f"^{x}$" for x in parts))
+    containers = [(re.compile(rx), [] if k == "list" else {}) for rx, k in block if k in ("list", "map")]
+    # per-leaf operations: the block and the coverage block are new (add only); a reason code is replaced; a coverage
+    # reason counter may appear, move or disappear; the summary mirror is replaced
+    op_rules = {"ticker": [(re.compile("^" + re.escape(HGD_PREFIX) + "(/.*|\\[.*)?$"), ("add",)),
+                           (re.compile("^" + re.escape(HGD_REASON_LEAF) + "$"), ("replace",))],
+                "coverage": [(comp(cov_hgd), ("add",)), (comp(cov_suff), ("add", "remove", "replace"))],
+                "summary": [(comp(summ), ("replace",))]}
+    return {"ticker": comp(ticker), "coverage": comp(cov_hgd + cov_suff), "summary": comp(summ),
+            "ops": ("add", "remove", "replace"), "op_rules": op_rules,
+            "containers": {"ticker": containers, "coverage": {}, "summary": []}}
+
+
+PATCH_MIGRATIONS[HGD_MIGRATION] = _hgd_grammar()
+# Governed tickers (a withheld metric in either run): the block may be added (its content is checked by H0 -- schema,
+# no amount fields -- and by the F2 leak scan of the whole ticker); revenue_cagr_3y's reason code may move only when
+# revenue itself is not withheld (GOVERNED_PATCH_SCOPE, the v2.6 rule). A withheld revenue keeps GOVERNANCE_WITHHELD.
+GOVERNED_PATCH_SCOPE[HGD_MIGRATION] = {HGD_METRIC: ("revenue",)}
+GOVERNED_PATCH_EXTRA_PREFIX = {HGD_MIGRATION: HGD_PREFIX}
+
+
 SUMMARY_FILE = "summary.json"
 SUMMARY_RUN_PATHS = re.compile(r"^/(generated_at_utc|reproducibility(/.*)?|records\[\d+\]/raw_input/(fetched_at_utc|loaded_at_utc|sha256|size_bytes))$")
 
@@ -566,7 +822,7 @@ def flat(o, p=""):
     out = {}
     if isinstance(o, dict):
         if not o: out[p] = {}
-        for k, v in o.items(): out.update(flat(v, f"{p}/{k}"))
+        for k, v in o.items(): out.update(flat(v, f"{p}/{pkey(k)}"))
     elif isinstance(o, list):
         if not o: out[p] = []
         for i, v in enumerate(o): out.update(flat(v, f"{p}[{i}]"))
@@ -576,6 +832,7 @@ def flat(o, p=""):
 def get_path(o, path):
     for tok in re.findall(r"/([^/\[]+)|\[(\d+)\]", path):
         k, i = tok
+        k = punkey(k)
         if k:
             if not isinstance(o, dict) or k not in o: return None
             o = o[k]
@@ -596,7 +853,7 @@ def unflatten(fl):
     """Inverse of flat(). Raises ValueError when the leaves do not form one consistent JSON document
     (e.g. a list with a missing index, or a path that is both a leaf and a container)."""
     root = _ABS
-    def tokens(path): return [(k, int(i) if i else None) for k, i in re.findall(r"/([^/\[]+)|\[(\d+)\]", path)]
+    def tokens(path): return [(punkey(k), int(i) if i else None) for k, i in re.findall(r"/([^/\[]+)|\[(\d+)\]", path)]
     def ensure(container, tok, nxt):
         k, i = tok
         if k:
@@ -1103,6 +1360,31 @@ def q_upstream_class(status):
 def q_days(later, earlier):
     if later is None or earlier is None: return None
     return (date.fromisoformat(later) - date.fromisoformat(earlier)).days
+def hgd_stage(r) -> dict:
+    return _d(stages(r).get("data_sufficiency"))
+
+
+def hgd_suff(r) -> dict:
+    return _d(_d(hgd_stage(r).get("sufficiency")).get(HGD_METRIC))
+
+
+def hgd_block(r):
+    """The revenue_cagr_3y block, or None when the ticker carries no history_gap_diagnostics key."""
+    st = hgd_stage(r)
+    return _d(st.get(HGD_STAGE_KEY)).get(HGD_METRIC) if HGD_STAGE_KEY in st else None
+
+
+def hgd_revenue_withheld(r) -> bool:
+    return "revenue" in _l(gate(r).get("withheld"))
+
+
+def run_has_hgd(run) -> bool:
+    """v2.13: a run carries HGD_V1 output (a ticker block key, the coverage block, or a new reason code anywhere)."""
+    return (any(HGD_STAGE_KEY in hgd_stage(r) for r in run.results.values())
+            or HGD_STAGE_KEY in _d(run.coverage)
+            or any(hgd_suff(r).get("reason_code") in HGD_NEW_CODES for r in run.results.values()))
+
+
 def run_has_quality(run) -> bool:
     return (any(isinstance(stages(r), dict) and "quality" in stages(r) for r in run.results.values())
             or "quality" in _d(run.coverage) or "quality" in _d(_d(run.coverage).get("stage_status_counts"))
@@ -1791,6 +2073,97 @@ class Checker:
                  "PASS" if not bad else "FAIL", "; ".join(bad) or f"BASE {at['base']['github_run_id']} / NEW {at['new']['github_run_id']}")
 
 
+    # ---------- H: v2.13 B-2 HGD_V1 history-gap diagnostic. Emits nothing when neither run carries HGD output.
+    def check_history_gap(self):
+        runs = [run for run in (self.base, self.new) if run_has_hgd(run)]
+        if not runs: return
+        for run in runs:
+            L, blocks, bad0, bad1, bad2, bad3 = run.label, {}, [], [], [], []
+            for t, r in sorted(run.results.items()):
+                st = hgd_stage(r)
+                if HGD_STAGE_KEY in st:
+                    hg = st[HGD_STAGE_KEY]
+                    if not isinstance(hg, dict) or set(hg) != {HGD_METRIC}:
+                        bad0.append(f"{t}: history_gap_diagnostics must hold exactly {HGD_METRIC}"); continue
+                    pr = hgd_block_problems(hg[HGD_METRIC])
+                    if pr: bad0.append(f"{t}: " + "; ".join(pr[:3])); continue
+                    blocks[t] = hg[HGD_METRIC]
+            for t, r in sorted(run.results.items()):
+                item, b = hgd_suff(r), blocks.get(t)
+                code, status = item.get("reason_code"), item.get("calculation_status")
+                if b is None:
+                    if code in HGD_NEW_CODES: bad3.append(f"{t}: {code} without a diagnostic block")
+                    continue
+                rule = b["classification"]["rule"]
+                if hgd_revenue_withheld(r):
+                    if not (status == "WITHHELD" and code == GOV_REASON): bad1.append(f"{t}: withheld revenue not WITHHELD/{GOV_REASON}")
+                    continue
+                if status != "MISSING": bad1.append(f"{t}: calculation_status={status}")
+                if code not in {HGD_CODE_BY_RULE[rule]} | HGD_KEEP_CODES: bad2.append(f"{t}: {rule} with reason_code={code}")
+            for rec in _l(run.summary.get("records")):
+                rc = _d(_d(_d(_d(rec).get("data_sufficiency")).get("components")).get(HGD_METRIC)).get("reason_code")
+                if rc in HGD_NEW_CODES and _d(rec).get("ticker") not in blocks:
+                    bad3.append(f"summary {_d(rec).get('ticker')}: {rc} without a diagnostic block")
+            n_rules = {k: sum(1 for b in blocks.values() if b["classification"]["rule"] == k) for k in HGD_RULES}
+            self.add(L, "H0 history-gap blocks: exact HGD_V1 schema (keys, types, enums, list limits; no amount field) "
+                        "and classification invariants", "PASS" if not bad0 else "FAIL",
+                     "; ".join(bad0[:8]) or f"{len(blocks)} block(s) " + ", ".join(f"{k}={v}" for k, v in n_rules.items()))
+            self.add(L, "H1 block => revenue_cagr_3y MISSING (governed withheld revenue: WITHHELD/GOVERNANCE_WITHHELD)",
+                     "PASS" if not bad1 else "FAIL", "; ".join(bad1[:8]) or f"{len(blocks)} block(s) consistent")
+            self.add(L, "H2 reason_code = code of the rule (CONCEPT_NOT_FOUND and WITHHELD keep precedence)",
+                     "PASS" if not bad2 else "FAIL", "; ".join(bad2[:8]) or f"{len(blocks)} block(s) consistent")
+            self.add(L, "H3 no diagnostic reason code without a block (ticker files and summary.json)",
+                     "PASS" if not bad3 else "FAIL", "; ".join(bad3[:8]) or "none found")
+            cov = _d(run.coverage).get(HGD_STAGE_KEY)
+            p5 = []
+            if not (isinstance(cov, dict) and set(cov) == {"diagnosed", "by_rule"} and isinstance(cov["by_rule"], dict)
+                    and set(cov["by_rule"]) == set(HGD_RULES)
+                    and all(type(v) is int and v >= 0 for v in [cov["diagnosed"], *cov["by_rule"].values()])):
+                p5.append("coverage history_gap_diagnostics must be exactly {diagnosed, by_rule{R1..R5, ERROR}} of counts")
+            else:
+                if cov["diagnosed"] != sum(cov["by_rule"].values()): p5.append("diagnosed != sum(by_rule)")
+                for k in HGD_RULES:
+                    if cov["by_rule"][k] != n_rules[k]: p5.append(f"by_rule {k}={cov['by_rule'][k]} vs ticker files {n_rules[k]}")
+                orv = [x for x in _l(_d(run.summary.get("operational_review")).get("reasons"))
+                       if _d(x).get("code") == "HISTORY_GAP_DIAGNOSTIC_ERROR"]
+                if n_rules["ERROR"] and not (len(orv) == 1 and str(_d(orv[0]).get("detail", "")).startswith(f"{n_rules['ERROR']} ticker(s)")):
+                    p5.append("ERROR block(s) without a matching operational_review HISTORY_GAP_DIAGNOSTIC_ERROR")
+                if not n_rules["ERROR"] and orv: p5.append("operational_review HISTORY_GAP_DIAGNOSTIC_ERROR without an ERROR block")
+            ok_n = sum(n_rules[k] for k in HGD_RULES if k != "ERROR")
+            self.add(L, "H5 coverage history_gap_diagnostics = recompute from ticker files (R1..R5 diagnosed vs ERROR separate)",
+                     "PASS" if not p5 else "FAIL", "; ".join(p5[:8]) or f"diagnosed {ok_n + n_rules['ERROR']} = R1..R5 {ok_n} + ERROR {n_rules['ERROR']}")
+        common = sorted(set(self.base.results) & set(self.new.results))
+        if not run_has_hgd(self.base):
+            p4, moves = [], {}
+            for t in common:
+                rb, rn = hgd_suff(self.base.results[t]), hgd_suff(self.new.results[t])
+                b, cb, cn = hgd_block(self.new.results[t]), rb.get("reason_code"), rn.get("reason_code")
+                if rb.get("calculation_status") != rn.get("calculation_status"): p4.append(f"{t}: calculation_status moved"); continue
+                if b is None or hgd_revenue_withheld(self.new.results[t]) or not isinstance(_d(b).get("classification"), dict):
+                    if cn != cb: p4.append(f"{t}: {cb} -> {cn} without an applicable block")
+                    continue
+                want = HGD_CODE_BY_RULE.get(b["classification"].get("rule")) if cb == HGD_INSUFFICIENT else cb
+                if cb != HGD_INSUFFICIENT and cb not in HGD_KEEP_CODES: p4.append(f"{t}: block on BASE reason {cb}")
+                elif cn != want: p4.append(f"{t}: {cb} -> {cn}, expected {want}")
+                else: moves[f"{cb}->{cn}"] = moves.get(f"{cb}->{cn}", 0) + 1
+            self.add("CMP", "H4 BASE -> NEW reason transitions: INSUFFICIENT_HISTORY -> code of the rule only; everything else unchanged",
+                     "PASS" if not p4 else "FAIL", "; ".join(p4[:8]) or ", ".join(f"{k}: {v}" for k, v in sorted(moves.items())) or "no transition")
+        def counts(run):
+            c = {}
+            for r in run.results.values():
+                item = hgd_suff(r)
+                if item and item.get("calculation_status") != "OK":
+                    k = item.get("reason_code") or NO_REASON_CODE; c[k] = c.get(k, 0) + 1
+            return c
+        def cov_counts(run):
+            return dict(_d(_d(_d(run.coverage).get("data_sufficiency")).get(HGD_METRIC)).get("by_reason_code"))
+        tb, tn, cb_, cn_ = counts(self.base), counts(self.new), cov_counts(self.base), cov_counts(self.new)
+        keys = sorted(set(tb) | set(tn) | set(cb_) | set(cn_))
+        dt = {k: tn.get(k, 0) - tb.get(k, 0) for k in keys}; dc = {k: cn_.get(k, 0) - cb_.get(k, 0) for k in keys}
+        p6 = [f"{k}: coverage {dc[k]:+d} vs tickers {dt[k]:+d}" for k in keys if dc[k] != dt[k]]
+        self.add("CMP", "H6 coverage revenue_cagr_3y by_reason_code change = ticker reason transitions (exact, per code)",
+                 "PASS" if not p6 else "FAIL", "; ".join(p6[:8]) or ", ".join(f"{k} {v:+d}" for k, v in dt.items() if v) or "no change")
+
     # ---------- Q: v2.9 Quality v0.2 stage (P2). Emits nothing when neither run carries Quality output (v2.8 output kept)
     def check_quality(self):
         if not (run_has_quality(self.new) or run_has_quality(self.base)): return
@@ -2445,6 +2818,7 @@ class Checker:
                          ("stages (S1)", self.check_stages), ("schema (T0)", self.check_schema),
                          ("governance (B)", self.check_governance),
                          ("coverage (C)", self.check_coverage), ("quality (Q)", self.check_quality),
+                         ("history gap (H)", self.check_history_gap),
                          ("run comparison (D)", self.check_diff),
                          ("PIT (E)", self.check_pit), ("leak (F)", self.check_leak)):
             try:
@@ -2561,6 +2935,8 @@ def patch_problems(pt) -> list[str]:
         if kind == "summary" and SUMMARY_RUN_PATHS.fullmatch(pa):
             p.append(f"entry {i}: {f}{pa} is a D7 run-metadata path; it cannot also be registered"); continue
         ops = grammar.get("ops", PATCH_OPS)
+        for rx, rule_ops in (grammar.get("op_rules") or {}).get(kind, ()):     # v2.13: per-leaf ops (first match)
+            if rx.fullmatch(pa): ops = rule_ops; break
         if not isinstance(op, str) or op not in ops: p.append(f"entry {i}: op must be one of {list(ops)}"); continue
         containers = grammar.get("containers")
         bad = _patch_value_problem(b, pa, containers, kind) or _patch_value_problem(n, pa, containers, kind)
