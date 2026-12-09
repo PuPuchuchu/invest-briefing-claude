@@ -412,6 +412,13 @@ def _reproducibility_block(
     elif manifest["status"] == sec_snapshot.SNAPSHOT_NO_SEC_INPUTS:
         reasons.append({"level": OPERATIONAL_REVIEW, "code": "NO_SEC_INPUTS",
                         "detail": "No SEC input file was loaded in this batch."})
+    hgd_errors = sum(
+        1 for r in (results or {}).values()
+        if ((((r or {}).get("stages") or {}).get("data_sufficiency") or {}).get("history_gap_diagnostics") or {})
+        .get("revenue_cagr_3y", {}).get("classification", {}).get("rule") == "ERROR")
+    if hgd_errors:
+        reasons.append({"level": OPERATIONAL_REVIEW, "code": "HISTORY_GAP_DIAGNOSTIC_ERROR",
+                        "detail": f"{hgd_errors} ticker(s): diagnostic exception isolated."})
     for flag in flags:
         reasons.append({"level": OPERATIONAL_REVIEW, "code": str(flag), "detail": "Reported by the caller (provenance)."})
     levels = {r["level"] for r in reasons}

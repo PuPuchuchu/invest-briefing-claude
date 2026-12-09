@@ -117,6 +117,11 @@ DATA_SUFFICIENCY_STATUSES = frozenset({"OK", "MISSING", "INVALID"})
 # metric_applicability.py's RESOLVER_IDS / POLICY_VERSIONS precedent).
 REASON_CODES = frozenset({"INSUFFICIENT_HISTORY", "CONCEPT_NOT_FOUND"})
 
+# B-2 HGD_V1 (design v2.4.2): codes the history-gap diagnostic may write
+# onto a MISSING revenue_cagr_3y whose reason was INSUFFICIENT_HISTORY.
+# classify_component_sufficiency() itself never emits them.
+HISTORY_GAP_REASON_CODES = frozenset({"COMPARATIVE_ONLY", "TAG_DISCONTINUITY", "HISTORY_GAP_UNRESOLVED"})
+
 # 2026-09-28 confirmation: INSUFFICIENT_HISTORY is a meaningful concept
 # only for the 5 GROWTH_METRICS (year-over-year / multi-year comparisons
 # that structurally require a second, older PIT-gated observation).

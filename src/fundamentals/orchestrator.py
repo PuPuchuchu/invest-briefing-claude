@@ -205,6 +205,8 @@ not a structural error, so this orchestrator does not block on it.
 
 from __future__ import annotations
 
+import logging
+import traceback
 from datetime import date, timedelta
 from typing import Any
 
@@ -222,6 +224,7 @@ from src.fundamentals.finance_lease_evidence_registry import (
     resolve_lease_scope_mismatch_with_evidence,
 )
 from src.fundamentals.growth import calculate_growth
+from src.fundamentals import history_gap_diagnostics
 from src.fundamentals.quality import calculate_quality_v02
 from src.fundamentals import per_share_comparatives
 from src.fundamentals.peer_classification import get_peer_mapping_as_of
@@ -240,6 +243,8 @@ from src.fundamentals.sec_normalizer import (
 from src.fundamentals.universe_membership import get_universe_membership_as_of
 from src.sec.fetcher import fetch_companyfacts, get_user_agent
 from src.sec.identity import normalize_issuer_identity
+
+_LOG = logging.getLogger(__name__)
 
 SCHEMA_VERSION = "orchestrator_v0.2"
 
@@ -576,6 +581,28 @@ def _growth_historical_slice(history: dict | None) -> dict[str, list[dict]]:
 # ============================================================
 # ORCHESTRATOR
 # ============================================================
+
+def _cik_int(cik: Any) -> Any:
+    try:
+        return int(str(cik))
+    except (TypeError, ValueError):
+        return cik
+
+
+def _apply_history_gap_block(stage: dict, block: dict) -> None:
+    """Attach the diagnostic and apply its code to revenue_cagr_3y. Priority
+    (v2.4.2 section 12): CONCEPT_NOT_FOUND > WITHHELD > classification.code >
+    INSUFFICIENT_HISTORY -- only an INSUFFICIENT_HISTORY reason is replaced
+    (WITHHELD is applied later by relabel_withheld_dependents and wins)."""
+    code = block["classification"]["code"]
+    if code not in history_gap_diagnostics.DIAGNOSTIC_CODES:
+        raise ValueError("HISTORY_GAP_CODE_UNREGISTERED")
+    stage["history_gap_diagnostics"] = {"revenue_cagr_3y": block}
+    entry = (stage.get("sufficiency") or {}).get("revenue_cagr_3y")
+    if isinstance(entry, dict) and entry.get("calculation_status") == "MISSING" \
+            and entry.get("reason_code") == "INSUFFICIENT_HISTORY":
+        entry["reason_code"] = code
+
 
 def run_fundamentals_pipeline(
     *,
@@ -1019,6 +1046,31 @@ def run_fundamentals_pipeline(
         "growth": growth_result,
     }
 
+    # B-2 HGD_V1 (design v2.4.2): history-gap diagnostic for a MISSING
+    # revenue_cagr_3y. Read-only; runs after Growth, before Data
+    # Sufficiency. Only this call is isolated (Exception, never
+    # BaseException); the result is applied after classification below.
+    history_gap_block = None
+    try:
+        history_gap_block = history_gap_diagnostics.diagnose_revenue_cagr_history_gap(
+            growth_result=growth_result,
+            revenue_metric=normalized["metrics"].get("revenue"),
+            gated_companyfacts=gated_companyfacts,
+            raw_companyfacts=raw_companyfacts,
+            sec_cutoff=sec_cutoff,
+            revenue_history=growth_historical.get("revenue"),
+            cik=_cik_int(cik),
+        )
+    except Exception as exc:  # noqa: BLE001 -- isolated by design (v2.4.2 section 13)
+        if history_gap_diagnostics.should_diagnose(growth_result, normalized["metrics"].get("revenue")):
+            history_gap_block = history_gap_diagnostics.error_block(exc)
+            frame = traceback.extract_tb(exc.__traceback__)[-1] if exc.__traceback__ else None
+            where = f"{frame.filename.rsplit('/', 1)[-1]}:{frame.lineno}:{frame.name}" if frame else "unknown"
+            _LOG.warning("HGD_ERROR ticker=%s metric=revenue_cagr_3y class=%s at=%s",
+                         ticker, type(exc).__name__, where)
+        else:
+            raise
+
     # --------------------------------------------------------
     # STAGE: DATA_SUFFICIENCY (2026-09-29, production-path verification
     # round -- Step 5B). Pure relabeling of the GROWTH stage's own
@@ -1048,6 +1100,8 @@ def run_fundamentals_pipeline(
         "status": STAGE_OK,
         "sufficiency": sufficiency,
     }
+    if history_gap_block is not None:
+        _apply_history_gap_block(stages["data_sufficiency"], history_gap_block)
 
     # DEC-055 D4: outputs depending on a withheld metric are labelled
     # WITHHELD rather than MISSING / CONCEPT_NOT_FOUND.

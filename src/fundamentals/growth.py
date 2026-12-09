@@ -676,6 +676,21 @@ def _select_three_year_revenue_pair(
 
 
 # ============================================================
+# PUBLIC WRAPPERS (B-2 HGD_V1, design v2.4.2 D-7)
+# ============================================================
+# Read-only entry points for the history-gap diagnostic: it must use the
+# SAME selection rule Growth uses, without importing private names.
+# The wrapped functions' bodies are unchanged.
+
+def select_three_year_revenue_pair(history):
+    return _select_three_year_revenue_pair(history)
+
+
+def year_value(record):
+    return _year_value(record)
+
+
+# ============================================================
 # FCF HISTORY
 # ============================================================
 
