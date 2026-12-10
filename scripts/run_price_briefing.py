@@ -59,7 +59,8 @@ from src.price_providers.sec_eps import (  # noqa: E402
     EpsSourceError, load_eps_source, load_ticker_ciks,
 )
 from src.price_providers.massive import (  # noqa: E402
-    ADAPTER_SCHEMA_VERSION, MassivePriceProvider, observed_decimal_places,
+    ADAPTER_SCHEMA_VERSION, TRADE_DATE_FAILURES, MassivePriceProvider, observed_decimal_places,
+    trade_date_failure_reason,
 )
 
 CONFIG_VERSION = "price_runner_v0.1"
@@ -221,7 +222,8 @@ def main(argv=None) -> int:
     expected = expected_latest_session(calendar, now_utc, midnight_et_after_session)
     start = expected - timedelta(days=LOOKBACK_DAYS)
     last_eval = date.fromisoformat(args.last_evaluated) if args.last_evaluated else None
-    provider = MassivePriceProvider(as_of=expected, auth_mode=args.auth.upper())
+    provider = MassivePriceProvider(as_of=expected, calendar=calendar,
+                                    auth_mode=args.auth.upper())
     coverage = provider.coverage()
     if start < coverage.bars_history_start:
         start = coverage.bars_history_start
@@ -247,6 +249,7 @@ def main(argv=None) -> int:
         splits_failed = True
         run["splits_error"] = exc.reason
     results, briefing = [], {}
+    trade_date_failed: dict[str, set[str]] = {}       # TRADE_DATE_* -> tickers
     for t in tickers:
         try:
             r = evaluate_ticker(provider, calendar, t, start, expected, now_utc,
@@ -258,7 +261,17 @@ def main(argv=None) -> int:
             results.append({"ticker": t, "error": exc.reason, "validation":
                             {"data_success": False}})
             briefing[t] = [f"[{t}] 가격 데이터 오류: {exc.reason}"]
+            code = trade_date_failure_reason(exc.reason)
+            if code is not None:
+                trade_date_failed.setdefault(code, set()).add(t)
     run["request_count"] = provider.request_count
+    # Massive trade-date normalization diagnostics (counts and dates only).
+    run["provider_date_rules"] = dict(provider.date_rule_counts)
+    run["trade_date_failures"] = {c: len(trade_date_failed.get(c, ())) for c in TRADE_DATE_FAILURES}
+    run["trade_date_failed_tickers"] = len(set().union(*trade_date_failed.values()))
+    mas = provider.max_actual_start
+    run["max_actual_start"] = mas.isoformat() if mas else None
+    run["actual_start_lag_days"] = (mas - start).days if mas else None
     run["data_success_all"] = all(r.get("validation", {}).get("data_success")
                                   for r in results)
     print(json.dumps({"run": run, "results": results, "briefing": briefing},

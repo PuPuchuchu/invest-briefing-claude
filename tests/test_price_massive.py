@@ -9,9 +9,11 @@ from src.price.calendar import NY_TZ
 from src.price.provider import ProviderError
 from src.price.schema import ActionType, Basis
 from src.price_providers import massive as m
+from src.price_providers.calendar_io import load_calendar
 
 TS = datetime(2026, 11, 24, 5, 10, tzinfo=timezone.utc)
 MARKER = "987654.321"
+CAL = load_calendar()
 
 
 def ms(d):
@@ -47,7 +49,7 @@ def provider(routes, **kw):
     def sleep(s):
         sleeps.append(s)
         clock_t[0] += s
-    p = m.MassivePriceProvider(as_of=date(2026, 11, 23), transport=t, clock=lambda: TS,
+    p = m.MassivePriceProvider(as_of=date(2026, 11, 23), calendar=CAL, transport=t, clock=lambda: TS,
                                sleep=sleep, monotonic=mono, **kw)
     return p, t, sleeps
 
@@ -69,8 +71,10 @@ def test_bars_parse_decimal_date_basis_and_query():
 
 
 def test_bar_date_uses_eastern_time_across_dst():
-    assert m.bar_session_date(ms(date(2026, 3, 9))) == date(2026, 3, 9)   # EDT
-    assert m.bar_session_date(ms(date(2026, 11, 2))) == date(2026, 11, 2)  # EST
+    # pre-23/5 midnight-ET bars (moved from bar_session_date, which was removed)
+    assert m.massive_trade_date(ms(date(2026, 3, 9)), calendar=CAL) == (date(2026, 3, 9), m.DATE_RULE_OLD)    # EDT
+    assert m.massive_trade_date(ms(date(2026, 11, 2)), calendar=CAL) == (date(2026, 11, 2), m.DATE_RULE_OLD)  # EST
+    assert not hasattr(m, "bar_session_date")
 
 
 def test_pagination_complete_and_foreign_host_rejected():

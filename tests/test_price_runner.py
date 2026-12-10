@@ -396,3 +396,103 @@ def test_eps_pe_gate_does_not_touch_other_tickers(monkeypatch, capsys, tmp_path)
     m = {x["metric"]: x for x in msft["facts"]}
     assert m["PE_TTM"]["calc_status"] == "OK" and m["PE_FY"]["calc_status"] == "OK"
     assert m["EPS_TTM"]["state"] == "VALUE_WITHHELD"
+
+
+# ---------------------------------------------------------------- Massive 23/5 trade-date (track P)
+NOW_23_5 = "2026-12-09T05:10:00+00:00"   # Wed 14:10 KST -> expected session Tue 12-08
+
+
+def make_transport_23_5(bad_ticker=None, splits_payload=None, raw_split_day=None):
+    """Bars in the provider's 23/5 convention: 00:00 ET before 2026-12-07,
+    21:00 ET of the previous evening from then on."""
+    def t_of(d):
+        if d < date(2026, 12, 7):
+            return int(datetime.combine(d, time(0), tzinfo=NY_TZ).timestamp() * 1000)
+        return int(datetime.combine(d - timedelta(days=1), time(21), tzinfo=NY_TZ).timestamp() * 1000)
+
+    def transport(url, headers):
+        if "/stocks/v1/splits" in url:
+            return 200, json.dumps(splits_payload or {"status": "OK", "results": []}).encode()
+        g = re.search(r"/range/1/day/(\d{4}-\d{2}-\d{2})/(\d{4}-\d{2}-\d{2})", url)
+        a, b = date.fromisoformat(g.group(1)), date.fromisoformat(g.group(2))
+        rows = []
+        for i, d in enumerate(sessions(a, b)):
+            c = PRICE_MARK if d == b else f"{100 + (i % 7) * 0.5:.2f}"
+            if raw_split_day and d < raw_split_day and "adjusted=false" in url \
+                    and "/ticker/AAPL/" in url:
+                c = f"{float(c) * 2:.2f}"
+            t = t_of(d)
+            if bad_ticker and f"/ticker/{bad_ticker}/" in url and d == b:
+                t -= 3600 * 1000                    # 20:00 ET: off rule
+            rows.append({"t": t, "o": c, "h": c, "l": c, "c": c, "v": 1000})
+        body = json.dumps({"status": "OK", "resultsCount": len(rows), "results": rows})
+        body = re.sub(r'"(\d+\.\d+)"', r"\1", body)
+        return 200, body.encode()
+    return transport
+
+
+def run_23_5(capsys, monkeypatch, *extra, bad_ticker=None, **kw):
+    _patch(monkeypatch, make_transport_23_5(bad_ticker, **kw))
+    rc = rpb.main(["--tickers", "aapl,MSFT", "--now-utc", NOW_23_5, "--price-precision", "0.01",
+                   *extra])
+    out = capsys.readouterr().out
+    return rc, out, json.loads(out)
+
+
+def test_23_5_bars_are_fresh_with_rule_diagnostics(monkeypatch, capsys, tmp_path):
+    (tmp_path / "AAPL_companyfacts.json").write_text(json.dumps(GOOD_CF), encoding="utf-8")
+    rc, out, doc = run_23_5(capsys, monkeypatch, "--sec-raw-dir", str(tmp_path))
+    run_ = doc["run"]
+    assert rc == 0 and run_["expected_session"] == "2026-12-08"
+    assert run_["data_success_all"] is True
+    for r in doc["results"]:
+        assert r["freshness"]["status"] == "FRESH"
+        assert r["freshness"]["actual_session"] == "2026-12-08"
+        assert r["provider"]["data_as_of"] == "2026-12-08"
+        assert set(momentum_statuses(r).values()) == {"OK"}
+    # 2 tickers x 2 bases; two post-cutover sessions (12-07, 12-08) per response
+    assert run_["provider_date_rules"]["NEW_2100_PRIOR"] == 8
+    assert run_["provider_date_rules"]["OLD_MIDNIGHT"] > 0
+    assert run_["trade_date_failures"] == {c: 0 for c in m.TRADE_DATE_FAILURES}
+    assert run_["trade_date_failed_tickers"] == 0
+    assert run_["max_actual_start"] is not None and 0 <= run_["actual_start_lag_days"] <= 7
+    facts = {f["metric"]: f for f in doc["results"][0]["facts"]}
+    assert facts["PE_TTM"]["calc_status"] == "OK"           # close date == expected session
+    assert PRICE_MARK not in out
+
+
+def test_23_5_off_rule_bar_fails_only_that_ticker(monkeypatch, capsys):
+    rc, out, doc = run_23_5(capsys, monkeypatch, bad_ticker="AAPL")
+    aapl, msft = doc["results"]
+    assert aapl["error"] == "MALFORMED_RESPONSE:TRADE_DATE_OFF_RULE"
+    assert msft["validation"]["data_success"] is True
+    assert doc["run"]["trade_date_failures"]["TRADE_DATE_OFF_RULE"] == 1
+    assert doc["run"]["trade_date_failed_tickers"] == 1
+    assert doc["run"]["data_success_all"] is False
+    assert PRICE_MARK not in out
+
+
+def test_pre_cutover_run_has_only_old_rule(patch_provider, capsys):
+    patch_provider()
+    rc, out, doc = run(capsys, "--price-precision", "0.01")
+    assert doc["run"]["provider_date_rules"]["NEW_2100_PRIOR"] == 0
+    assert doc["run"]["provider_date_rules"]["OLD_MIDNIGHT"] > 0
+    assert doc["run"]["trade_date_failed_tickers"] == 0
+
+
+def test_23_5_split_on_post_cutover_session_matches_bar_date(monkeypatch, capsys):
+    # Split executed on Mon 2026-12-07 (first 21:00-convention bar, t = Sun 12-06 21:00 ET).
+    # The raw jump sits between the 12-04 and 12-07 bars only if trade dates are normalized;
+    # the old ET-date reading would put the post-split bar on Sunday 12-06.
+    day = date(2026, 12, 7)
+    payload = {"status": "OK", "results": [{
+        "ticker": "AAPL", "execution_date": day.isoformat(), "split_from": 1,
+        "split_to": 2, "adjustment_type": "forward_split"}]}
+    rc, out, doc = run_23_5(capsys, monkeypatch, "--price-precision", "0.01",
+                            splits_payload=payload, raw_split_day=day)
+    aapl, msft = doc["results"]
+    assert aapl["status"]["corporate_action"] == "PENDING_SEC"
+    assert set(momentum_statuses(aapl).values()) == {"OK"}
+    assert aapl["freshness"]["actual_session"] == "2026-12-08"
+    assert doc["run"]["trade_date_failed_tickers"] == 0
+    assert PRICE_MARK not in out

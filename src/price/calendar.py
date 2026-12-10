@@ -35,6 +35,14 @@ class TradingCalendar:
     holidays: frozenset[date]
     early_closes: dict[date, time] = field(default_factory=dict)
     calendar_version: str = "UNSPECIFIED"
+    # Inclusive date range the holiday list is known to cover. None = unknown;
+    # consumers that need it (Massive trade-date normalization) fail closed.
+    coverage_start: Optional[date] = None
+    coverage_end: Optional[date] = None
+
+    def covers(self, d: date) -> bool:
+        return (self.coverage_start is not None and self.coverage_end is not None
+                and self.coverage_start <= d <= self.coverage_end)
 
     def is_trading_day(self, d: date) -> bool:
         return d.weekday() < 5 and d not in self.holidays
