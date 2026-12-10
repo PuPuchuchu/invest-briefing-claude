@@ -1815,7 +1815,7 @@ def comp(p, lab, t, m): return p.res[lab][t]["stages"]["growth"]["growth"]["comp
 
 class MigrationAllowanceV24(unittest.TestCase):
     def test_version_is_current(self):
-        self.assertEqual(ck.VERSION, "checker_v2.12")            # F5 migration (explicit revision; was v2.11)
+        self.assertEqual(ck.VERSION, "checker_v2.13")            # B-2 HGD_V1 migration (explicit revision; was v2.12)
 
     def test_exact_expected_additions_pass(self):
         code, out = run_pair(mig_pair(), profile=mig_profile())
@@ -2338,7 +2338,9 @@ class ExpectedPatchStep246N(unittest.TestCase):
         self.assertIn(N_MIG, ck.PATCH_MIGRATIONS)
         # v2.9 (explicit revision): the registry gains P2_QUALITY_V02_STAGE; the two earlier migrations are unchanged
         # v2.12 (explicit revision): the registry gains F5_FY_LABEL_COLLISION; the earlier migrations are unchanged
-        self.assertEqual(sorted(ck.PATCH_MIGRATIONS), sorted([P25_MIG, N_MIG, "P2_QUALITY_V02_STAGE", "F5_FY_LABEL_COLLISION"]))
+        # v2.13 (explicit revision): the registry gains B2_HGD_V1_HISTORY_GAP; the earlier migrations are unchanged
+        self.assertEqual(sorted(ck.PATCH_MIGRATIONS), sorted([P25_MIG, N_MIG, "P2_QUALITY_V02_STAGE", "F5_FY_LABEL_COLLISION",
+                                                              "B2_HGD_V1_HISTORY_GAP"]))
         # N-P1 (explicit revision of the N-P0 test): the mirror gains the code together with production growth.py
         self.assertIn(N_UNAVAILABLE, ck.GROWTH_REASON_CODES)
         self.assertEqual(len(ck.GROWTH_REASON_CODES), 9)
@@ -2628,8 +2630,10 @@ print(json.dumps({"problems": problems, "attempts": attempts,
                 with open(f, "w", encoding="utf-8") as fh: fh.write(source)
             return ck.governed_scope_parity_problems(f, scope)
 
+    # v2.13 (explicit revision): production's map also declares revenue_cagr_3y (scoped by B2_HGD_V1_HISTORY_GAP)
     PROD_OK = ('_GROWTH_METRIC_CONCEPT_DEPENDENCIES = {\n    "revenue_yoy": ("revenue",),\n'
-               '    "eps_yoy": ("diluted_eps",),\n    "fcf_yoy": ("cfo", "capex"),\n}\n')
+               '    "eps_yoy": ("diluted_eps",),\n    "fcf_yoy": ("cfo", "capex"),\n'
+               '    "revenue_cagr_3y": ("revenue",),\n}\n')
 
     def test_parity_matching_mapping_passes(self):
         self.assertEqual(self._parity(self.PROD_OK), [])
@@ -2674,7 +2678,9 @@ print(json.dumps({"problems": problems, "attempts": attempts,
     def test_dependency_maps_unchanged(self):
         self.assertEqual(ck.GROWTH_DEPS, {"fcf_yoy": ("cfo", "capex"), "operating_income_yoy": ("operating_income",)})
         self.assertNotIn("eps_yoy", ck.GROWTH_DEPS)
-        self.assertEqual(ck.GOVERNED_PATCH_SCOPE, {N_MIG: {"eps_yoy": ("diluted_eps",)}})
+        # v2.13 (explicit revision): revenue_cagr_3y's reason code may move on a governed ticker unless revenue is withheld
+        self.assertEqual(ck.GOVERNED_PATCH_SCOPE, {N_MIG: {"eps_yoy": ("diluted_eps",)},
+                                                   "B2_HGD_V1_HISTORY_GAP": {"revenue_cagr_3y": ("revenue",)}})
 
 
 
@@ -4159,3 +4165,357 @@ class F5MigrationV212(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+# ---------------------------------------------------------------- v2.13: B-2 HGD_V1 history-gap diagnostic (synthetic)
+HGD_MIG = "B2_HGD_V1_HISTORY_GAP"
+HGD_P = "/stages/data_sufficiency/history_gap_diagnostics/revenue_cagr_3y"
+HGD_R = "/stages/data_sufficiency/sufficiency/revenue_cagr_3y/reason_code"
+HGD_SUMM = "/data_sufficiency/components/revenue_cagr_3y/reason_code"
+
+
+def hgd_evidence(state="S_FRP", **kw):
+    """A design-shaped HGD_V1 evidence object (no amounts). state S_FRP = R1/R4 shape, S_NONE = R3 shape."""
+    frp = state == "S_FRP"
+    ev = {"latest_period_end": "2025-12-31", "target_window": {"from": "2022-12-10", "to": "2023-01-21"},
+          "selected_state": state, "foreign_gate": False,
+          "field_defects": {"missing_fields": {}, "malformed_fields": {}, "defect_observation_count": 0, "pit_unverifiable": 0},
+          "fiscal_year_basis": {"latest_fy": 2025 if frp else None, "target_fy": 2022 if frp else None,
+                                "pipeline_latest_fy": 2025 if frp else None,
+                                "checks": {k: (True if frp else None) for k in ("F1", "F2", "F3", "F4", "F5")}, "failed_checks": []},
+          "fy_chain": None if not frp else {
+              "tags": ["us-gaap:Revenues"], "status": "PASS", "failure": None,
+              "periods": [{"start": f"{y}-01-01", "end": f"{y}-12-31", "source_tags": ["us-gaap:Revenues"]} for y in (2025, 2024, 2023, 2022)]},
+          "transition_signal_count": {"10-KT": 0, "10-KT/A": 0}, "amendment_signal_count": 0, "amendment_signal_group_count": 0,
+          "selected_tag": {"namespace": "us-gaap", "tag": "Revenues", "unit": "USD"},
+          "target_period": {"start": "2022-01-01", "end": "2022-12-31"} if frp else None,
+          "target_observations": [{"start": "2022-01-01", "end": "2022-12-31", "filed": "2023-02-01", "form": "10-K", "fy": 2022,
+                                   "fp": "FY", "accn": "0000000001-23-000001", "filing_window": "within_365d"}] if frp else [],
+          "observation_count": 1 if frp else 0, "observations_truncated": False, "alternative_tags": [], "also_qualified": [],
+          "cross_alternative_checks": [], "identity_table_version": "HGD_V1-EMPTY", "identity_block_reason": None,
+          "full_scan": None if frp else {"result": "NONE_FOUND", "matched_group_count": 0, "matched_tag_count": 0,
+                                         "matched_unit_count": 0, "matched_unit_strings": [], "matched_unit_strings_truncated": False,
+                                         "inconclusive_observation_count": 0,
+                                         "inconclusive_causes": {c: 0 for c in ("end_missing", "end_null", "end_malformed", "start_null",
+                                                                                "start_malformed", "filed_unverifiable")},
+                                         "governance_exclusion": "NOT_APPLIED", "governance_exclusion_complete": None,
+                                         "excluded_tag_match_count": None},
+          "collected_reasons": [], "error_class": None}
+    ev.update(kw)
+    return ev
+
+
+def hgd_block(rule, **kw):
+    code = {"R1": "COMPARATIVE_ONLY", "R2": "TAG_DISCONTINUITY", "R3": "INSUFFICIENT_HISTORY"}.get(rule, "HISTORY_GAP_UNRESOLVED")
+    if rule == "ERROR":
+        return {"diagnostic_version": "HGD_V1", "classification": {"code": code, "rule": "ERROR", "reason": None, "secondary_reasons": []},
+                "evidence": {"error_class": "HistoryGapDiagnosticError"}}
+    reasons = kw.pop("reasons", [])
+    ev = hgd_evidence("S_NONE" if rule == "R3" else "S_FRP", collected_reasons=list(reasons), **kw)
+    return {"diagnostic_version": "HGD_V1",
+            "classification": {"code": code, "rule": rule, "reason": reasons[0] if reasons else None, "secondary_reasons": list(reasons[1:])},
+            "evidence": ev}
+
+
+def hgd_set(p, lab, t, block, code, status="MISSING"):
+    st = p.res[lab][t]["stages"]["data_sufficiency"]
+    st["sufficiency"]["revenue_cagr_3y"] = {"metric": "revenue_cagr_3y", "calculation_status": status, "reason_code": code, "detail": None}
+    if block is not None:
+        st["history_gap_diagnostics"] = {"revenue_cagr_3y": block}
+
+
+def hgd_summary_mut(p, lab):
+    def mut(summary):
+        for rec in summary["records"]:
+            item = p.res[lab][rec["ticker"]]["stages"]["data_sufficiency"]["sufficiency"].get("revenue_cagr_3y")
+            if item:
+                rec["data_sufficiency"] = {"components": {"revenue_cagr_3y": {"calculation_status": item["calculation_status"],
+                                                                              "reason_code": item["reason_code"]}}}
+    return mut
+
+
+def hgd_cov_mut(p, lab, ops_extra=None):
+    def mut(cov):
+        blocks = [r["stages"]["data_sufficiency"].get("history_gap_diagnostics", {}).get("revenue_cagr_3y") for r in p.res[lab].values()]
+        blocks = [b for b in blocks if b]
+        if blocks or ops_extra == "force":
+            by = {k: sum(1 for b in blocks if b["classification"]["rule"] == k) for k in ("R1", "R2", "R3", "R4", "R5", "ERROR")}
+            cov["history_gap_diagnostics"] = {"diagnosed": len(blocks), "by_rule": by}
+        if callable(ops_extra): ops_extra(cov)
+    return mut
+
+
+def hgd_pair(new=True, base_blocks=False):
+    """Same-policy pair. BASE: AAPL / LLY / GE revenue_cagr_3y MISSING/INSUFFICIENT_HISTORY (pre-B2). NEW: AAPL R4
+    (-> HISTORY_GAP_UNRESOLVED), LLY R3 (keeps INSUFFICIENT_HISTORY), GE (governed; revenue not withheld) R1
+    (-> COMPARATIVE_ONLY), plus the coverage block and the summary mirror."""
+    p = Pair()
+    for t in p.tickers: hgd_set(p, "BASE", t, None, "INSUFFICIENT_HISTORY")
+    p.res["NEW"] = copy.deepcopy(p.res["BASE"]); p.policy["NEW"] = ck.POLICY_V1; p.raw["NEW"] = copy.deepcopy(p.raw["BASE"])
+    if new:
+        hgd_set(p, "NEW", "AAPL", hgd_block("R4"), "HISTORY_GAP_UNRESOLVED")
+        hgd_set(p, "NEW", "LLY", hgd_block("R3"), "INSUFFICIENT_HISTORY")
+        hgd_set(p, "NEW", "GE", hgd_block("R1"), "COMPARATIVE_ONLY")
+    if base_blocks:
+        p.res["BASE"] = copy.deepcopy(p.res["NEW"])
+    for lab in ("BASE", "NEW"):
+        p.summary_mut[lab] = hgd_summary_mut(p, lab); p.cov_mut[lab] = hgd_cov_mut(p, lab)
+    return p
+
+
+def hgd_entries(p):
+    """p25_entries plus summary.json leaf differences (test oracle)."""
+    out = p25_entries(p)
+    fa, fb = ck.flat(json.loads(p.files("BASE")["summary.json"])), ck.flat(json.loads(p.files("NEW")["summary.json"]))
+    for path in sorted(set(fa) | set(fb)):
+        if ck.SUMMARY_RUN_PATHS.fullmatch(path): continue
+        va, vb = fa.get(path, ABS), fb.get(path, ABS)
+        if ck.same_leaf(va, vb): continue
+        op = "add" if va is ABS else ("remove" if vb is ABS else "replace")
+        out.append({"file": "summary.json", "path": path, "op": op, "base": copy.deepcopy(va), "new": copy.deepcopy(vb)})
+    return out
+
+
+H_IDS = ("H0", "H1", "H2", "H3", "H5")
+
+
+class HgdMigrationV213(unittest.TestCase):
+    def _run(self, p, entries=None, mig=HGD_MIG):
+        return run_pair(p, profile=n_profile(hgd_entries(p) if entries is None else entries, mig))
+
+    def test_registered(self):
+        self.assertEqual(ck.VERSION, "checker_v2.13")
+        self.assertIn(HGD_MIG, ck.PATCH_MIGRATIONS)
+        self.assertEqual(ck.GOVERNED_PATCH_SCOPE[HGD_MIG], {"revenue_cagr_3y": ("revenue",)})
+        self.assertNotIn(HGD_MIG, ck.GOVERNED_PATCH_STAGE)
+
+    def test_exact_patch_passes(self):
+        p = hgd_pair(); E = hgd_entries(p)
+        self.assertTrue(any(e["file"] == "summary.json" for e in E))
+        self.assertTrue(any(e["file"] == "GE.json" for e in E))
+        code, out = self._run(p, E)
+        self.assertEqual(code, 0, out)
+        for c in ("D2", "D9", "C3", "P0", "H4", "H6"): self.assertEqual(verdict(out, c), "PASS", out)
+        for c in H_IDS: self.assertEqual(verdict(out, c, "NEW"), "PASS", out)
+        self.assertIsNone(verdict(out, "H0", "BASE"))          # BASE is pre-B2: no H lines for it
+        self.assertIn("INSUFFICIENT_HISTORY->HISTORY_GAP_UNRESOLVED: 1", out)
+        self.assertIn("INSUFFICIENT_HISTORY->COMPARATIVE_ONLY: 1", out)
+        self.assertIn("diagnosed 3 = R1..R5 3 + ERROR 0", out)
+
+    def test_oracle_contents_and_ops(self):
+        E = hgd_entries(hgd_pair())
+        ops = {(e["file"], e["path"]): e["op"] for e in E}
+        self.assertEqual(ops[("AAPL.json", HGD_R)], "replace")
+        self.assertNotIn(("LLY.json", HGD_R), ops)                             # R3 keeps INSUFFICIENT_HISTORY
+        self.assertEqual(ops[("LLY.json", HGD_P + "/classification/rule")], "add")
+        # a key holding "/" is one path token, escaped RFC 6901 style ("10-KT/A" -> "10-KT~1A")
+        self.assertEqual(ops[("AAPL.json", HGD_P + "/evidence/transition_signal_count/10-KT~1A")], "add")
+        self.assertNotIn(("AAPL.json", HGD_P + "/evidence/transition_signal_count/10-KT/A"), ops)
+        self.assertEqual(ops[("AAPL.json", HGD_P + "/evidence/alternative_tags")], "add")   # registered empty container
+        self.assertEqual(ops[("coverage.json", "/history_gap_diagnostics/by_rule/R4")], "add")
+        self.assertTrue(all(o == "add" for (f, pa), o in ops.items() if pa.startswith(HGD_P)))
+        self.assertIn(("summary.json", "/records[0]" + HGD_SUMM), ops)
+
+    def test_unregistered_or_omitted_change_fails(self):
+        p = hgd_pair(); E = [e for e in hgd_entries(p) if e["path"] != HGD_R or e["file"] != "AAPL.json"]
+        code, out = self._run(p, E)
+        self.assertEqual(code, 1, out); self.assertEqual(verdict(out, "D2"), "FAIL", out)
+
+    def test_paths_outside_the_grammar_are_input_errors(self):
+        bad = [("AAPL.json", HGD_P), ("AAPL.json", HGD_P + "/evidence"), ("AAPL.json", HGD_P + "/evidence/val"),
+               ("AAPL.json", HGD_P + "/evidence/target_observations[10]/accn"),
+               ("AAPL.json", HGD_P + "/evidence/target_observations[0]/val"),
+               ("AAPL.json", HGD_P + "/evidence/field_defects/missing_fields/val"),
+               ("AAPL.json", "/stages/data_sufficiency/history_gap_diagnostics/revenue_yoy/classification/rule"),
+               ("AAPL.json", "/stages/data_sufficiency/sufficiency/revenue_cagr_3y/calculation_status"),
+               ("AAPL.json", "/stages/data_sufficiency/sufficiency/revenue_yoy/reason_code"),
+               ("AAPL.json", f"{G}/components/revenue_cagr_3y/status"), ("AAPL.json", "/stages/quality/quality/element/score"),
+               ("coverage.json", "/history_gap_diagnostics"), ("coverage.json", "/history_gap_diagnostics/by_rule"),
+               ("coverage.json", "/history_gap_diagnostics/by_rule/R6"),
+               ("coverage.json", "/data_sufficiency/revenue_cagr_3y/by_reason_code"),
+               ("coverage.json", "/data_sufficiency/revenue_cagr_3y/by_reason_code/OTHER_CODE"),
+               ("coverage.json", "/data_sufficiency/revenue_cagr_3y/by_calculation_status/MISSING"),
+               ("coverage.json", "/data_sufficiency/revenue_yoy/by_reason_code/COMPARATIVE_ONLY"),
+               ("summary.json", "/records[0]/data_sufficiency/components/revenue_cagr_3y/calculation_status"),
+               ("summary.json", "/records[0]/growth/components/revenue_cagr_3y/reason_code")]
+        p = hgd_pair()
+        for f, pa in bad:
+            with self.subTest(file=f, path=pa):
+                code, out = self._run(p, [{"file": f, "path": pa, "op": "replace", "base": 1, "new": 2}])
+                self.assertEqual(code, 3, out); self.assertIn("[INPUT ERROR]", out); self.assertNotIn("Traceback", out)
+
+    def test_per_leaf_ops(self):
+        B = dict(P25_BIND)
+        def probs(f, pa, op, b, n):
+            return ck.patch_problems({"migration_id": HGD_MIG, "binding": B, "entries": [{"file": f, "path": pa, "op": op, "base": b, "new": n}]})
+        self.assertEqual(probs("AAPL.json", HGD_P + "/classification/rule", "add", ABS, "R4"), [])
+        self.assertTrue(probs("AAPL.json", HGD_P + "/classification/rule", "replace", "R3", "R4"))
+        self.assertTrue(probs("AAPL.json", HGD_P + "/classification/rule", "remove", "R3", ABS))
+        self.assertEqual(probs("AAPL.json", HGD_R, "replace", "INSUFFICIENT_HISTORY", "COMPARATIVE_ONLY"), [])
+        self.assertTrue(probs("AAPL.json", HGD_R, "add", ABS, "COMPARATIVE_ONLY"))
+        self.assertTrue(probs("coverage.json", "/history_gap_diagnostics/diagnosed", "replace", 1, 2))
+        for op, b, n in (("add", ABS, 1), ("remove", 1, ABS), ("replace", 1, 2)):
+            self.assertEqual(probs("coverage.json", "/data_sufficiency/revenue_cagr_3y/by_reason_code/INSUFFICIENT_HISTORY", op, b, n), [])
+        self.assertTrue(probs("summary.json", "/records[0]" + HGD_SUMM, "add", ABS, "X"))
+        # empty containers only at registered container paths; never a parent object
+        self.assertEqual(probs("AAPL.json", HGD_P + "/evidence/collected_reasons", "add", ABS, []), [])
+        self.assertEqual(probs("AAPL.json", HGD_P + "/evidence/field_defects/malformed_fields", "add", ABS, {}), [])
+        self.assertTrue(probs("AAPL.json", HGD_P + "/evidence/collected_reasons", "add", ABS, {}))
+        self.assertTrue(probs("AAPL.json", HGD_P + "/evidence/target_period", "add", ABS, {"start": "x"}))
+        self.assertTrue(probs("AAPL.json", HGD_P + "/evidence/selected_state", "add", ABS, []))
+
+    def test_governed_scope(self):
+        mig = HGD_MIG
+        self.assertIsNone(ck.governed_entry_problem(mig, HGD_P + "/classification/rule", {"cfo"}))
+        self.assertIsNone(ck.governed_entry_problem(mig, HGD_P + "/classification/rule", {"revenue"}))   # block: H0 + F2
+        self.assertIsNone(ck.governed_entry_problem(mig, HGD_R, {"cfo", "capex"}))
+        self.assertIn("revenue", ck.governed_entry_problem(mig, HGD_R, {"revenue"}))
+        self.assertIsNotNone(ck.governed_entry_problem(mig, "/stages/data_sufficiency/sufficiency/fcf_yoy/reason_code", {"cfo"}))
+        self.assertIsNotNone(ck.governed_entry_problem(mig, HGD_P + "x/classification/rule", {"cfo"}))
+
+    def test_h0_schema_and_invariants(self):
+        cases = {
+            "extra evidence field": lambda b: b["evidence"].update(val=123456789),
+            "amount in an observation": lambda b: b["evidence"]["target_observations"][0].update(val=123456789),
+            "missing key": lambda b: b["evidence"].pop("full_scan"),
+            "wrong type": lambda b: b["evidence"].update(observation_count="1"),
+            "negative count": lambda b: b["evidence"].update(amendment_signal_count=-1),
+            "bad enum": lambda b: b["evidence"].update(selected_state="S_OTHER"),
+            "bad date": lambda b: b["evidence"].update(latest_period_end="2025-02-30"),
+            "bad accession": lambda b: b["evidence"]["target_observations"][0].update(accn="123"),
+            "list too long": lambda b: b["evidence"].update(target_observations=b["evidence"]["target_observations"] * 11),
+            "code not of rule": lambda b: b["classification"].update(code="COMPARATIVE_ONLY"),
+            "reasons on R4": lambda b: b["classification"].update(reason="R1_PARTIAL"),
+            "extra block key": lambda b: b.update(note="x"),
+            "version": lambda b: b.update(diagnostic_version="HGD_V2"),
+        }
+        for name, mut in cases.items():
+            with self.subTest(case=name):
+                p = hgd_pair(); mut(p.res["NEW"]["AAPL"]["stages"]["data_sufficiency"]["history_gap_diagnostics"]["revenue_cagr_3y"])
+                code, out = run_pair(p, profile=P25_PROFILE)
+                self.assertEqual(verdict(out, "H0", "NEW"), "FAIL", out); self.assertNotIn("Traceback", out)
+                self.assertNotIn("123456789", out)
+
+    def test_h0_r5_and_error_shapes(self):
+        ok_r5 = hgd_block("R5", reasons=["FY_BASIS_UNVERIFIED", "R1_PARTIAL"])
+        self.assertEqual(ck.hgd_block_problems(ok_r5), [])
+        self.assertEqual(ck.hgd_block_problems(hgd_block("ERROR")), [])
+        bad = copy.deepcopy(ok_r5); bad["classification"]["reason"], bad["classification"]["secondary_reasons"] = "R1_PARTIAL", ["FY_BASIS_UNVERIFIED"]
+        self.assertTrue(ck.hgd_block_problems(bad))                                    # out of priority order
+        bad = copy.deepcopy(ok_r5); bad["evidence"]["collected_reasons"] = ["R1_PARTIAL"]
+        self.assertTrue(ck.hgd_block_problems(bad))                                    # differs from collected_reasons
+        bad = hgd_block("R5"); self.assertTrue(ck.hgd_block_problems(bad))             # R5 without a reason
+        bad = hgd_block("ERROR"); bad["evidence"]["detail"] = "x"
+        self.assertTrue(ck.hgd_block_problems(bad))
+        bad = hgd_block("ERROR"); bad["evidence"]["error_class"] = "bad message: 12"
+        self.assertTrue(ck.hgd_block_problems(bad))
+
+    def test_h1_h2_h3_h4(self):
+        p = hgd_pair(); hgd_set(p, "NEW", "AAPL", hgd_block("R4"), "COMPARATIVE_ONLY")
+        code, out = run_pair(p, profile=P25_PROFILE)
+        self.assertEqual(verdict(out, "H2", "NEW"), "FAIL", out); self.assertEqual(verdict(out, "H4"), "FAIL", out)
+        p = hgd_pair(); hgd_set(p, "NEW", "AAPL", hgd_block("R4"), "HISTORY_GAP_UNRESOLVED", status="INVALID")
+        code, out = run_pair(p, profile=P25_PROFILE)
+        self.assertEqual(verdict(out, "H1", "NEW"), "FAIL", out)
+        p = hgd_pair(); del p.res["NEW"]["LLY"]["stages"]["data_sufficiency"]["history_gap_diagnostics"]
+        hgd_set(p, "NEW", "LLY", None, "TAG_DISCONTINUITY")
+        code, out = run_pair(p, profile=P25_PROFILE)
+        self.assertEqual(verdict(out, "H3", "NEW"), "FAIL", out); self.assertEqual(verdict(out, "H4"), "FAIL", out)
+
+    def test_concept_not_found_keeps_precedence(self):
+        p = hgd_pair()
+        hgd_set(p, "BASE", "AAPL", None, "CONCEPT_NOT_FOUND"); hgd_set(p, "NEW", "AAPL", hgd_block("R4"), "CONCEPT_NOT_FOUND")
+        code, out = self._run(p)
+        self.assertEqual(code, 0, out)
+        for c in ("H4", "H6"): self.assertEqual(verdict(out, c), "PASS", out)
+        self.assertEqual(verdict(out, "H2", "NEW"), "PASS", out)
+        p = hgd_pair()
+        hgd_set(p, "BASE", "AAPL", None, "CONCEPT_NOT_FOUND"); hgd_set(p, "NEW", "AAPL", hgd_block("R4"), "HISTORY_GAP_UNRESOLVED")
+        # the CONCEPT_NOT_FOUND coverage counter would move: not a leaf of the migration -> rejected before any check
+        code, out = self._run(p)
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("by_reason_code/CONCEPT_NOT_FOUND' is not an allowed leaf of B2_HGD_V1_HISTORY_GAP", out)
+        # without that coverage entry (patch limited to the ticker files) H4 itself flags the transition
+        ents = [e for e in hgd_entries(p) if not e["path"].endswith("/CONCEPT_NOT_FOUND")]
+        code, out = self._run(p, entries=ents)
+        self.assertEqual(verdict(out, "H4"), "FAIL", out)
+
+    def test_h5_coverage_block(self):
+        def wrong(cov): cov["history_gap_diagnostics"]["by_rule"]["R4"] = 0; cov["history_gap_diagnostics"]["by_rule"]["R5"] = 1
+        p = hgd_pair(); p.cov_mut["NEW"] = hgd_cov_mut(p, "NEW", wrong)
+        code, out = run_pair(p, profile=P25_PROFILE)
+        self.assertEqual(verdict(out, "H5", "NEW"), "FAIL", out)
+        def extra(cov): cov["history_gap_diagnostics"]["total"] = 3
+        p = hgd_pair(); p.cov_mut["NEW"] = hgd_cov_mut(p, "NEW", extra)
+        code, out = run_pair(p, profile=P25_PROFILE)
+        self.assertEqual(verdict(out, "H5", "NEW"), "FAIL", out)
+        p = hgd_pair(); p.cov_mut["NEW"] = lambda cov: None                     # NEW carries blocks, coverage block missing
+        code, out = run_pair(p, profile=P25_PROFILE)
+        self.assertEqual(verdict(out, "H5", "NEW"), "FAIL", out)
+
+    def test_h5_error_rule_needs_operational_review(self):
+        p = hgd_pair(); hgd_set(p, "NEW", "AAPL", hgd_block("ERROR"), "HISTORY_GAP_UNRESOLVED")
+        code, out = run_pair(p, profile=P25_PROFILE)
+        self.assertEqual(verdict(out, "H5", "NEW"), "FAIL", out)
+        self.assertEqual(verdict(out, "H0", "NEW"), "PASS", out)
+        base_mut = p.summary_mut["NEW"]
+        def with_review(summary):
+            base_mut(summary)
+            summary["operational_review"] = {"status": "REVIEW", "reasons": [
+                {"level": "REVIEW", "code": "HISTORY_GAP_DIAGNOSTIC_ERROR", "detail": "1 ticker(s): diagnostic exception isolated."}]}
+        p.summary_mut["NEW"] = with_review
+        code, out = run_pair(p, profile=P25_PROFILE)
+        self.assertEqual(verdict(out, "H5", "NEW"), "PASS", out)
+        self.assertIn("diagnosed 3 = R1..R5 2 + ERROR 1", out)
+
+    def test_h6_counter_delta(self):
+        def skew(cov):
+            b = cov["data_sufficiency"]["revenue_cagr_3y"]["by_reason_code"]
+            b["INSUFFICIENT_HISTORY"] = b.get("INSUFFICIENT_HISTORY", 0) + 1
+        p = hgd_pair(); p.cov_mut["NEW"] = hgd_cov_mut(p, "NEW", skew)
+        code, out = run_pair(p, profile=P25_PROFILE)
+        self.assertEqual(verdict(out, "H6"), "FAIL", out)
+
+    def test_post_b2_pair_without_change(self):
+        p = hgd_pair(base_blocks=True)
+        code, out = run_pair(p, profile=P25_PROFILE)
+        self.assertEqual(code, 0, out)
+        for lab in ("BASE", "NEW"):
+            for c in H_IDS: self.assertEqual(verdict(out, c, lab), "PASS", out)
+        self.assertIsNone(verdict(out, "H4"))
+        self.assertEqual(verdict(out, "H6"), "PASS", out)
+
+    def test_pre_b2_pair_prints_no_h_lines(self):
+        for p in (Pair(), hgd_pair(new=False)):
+            code, out = run_pair(p, profile=P25_PROFILE if p.policy["NEW"] == ck.POLICY_V1 else PROFILE)
+            self.assertEqual(code, 0, out)
+            for c in ("H0", "H1", "H2", "H3", "H4", "H5", "H6"): self.assertIsNone(verdict(out, c), out)
+            self.assertNotIn(HGD_MIG, out)
+
+    def test_without_patch_the_change_fails(self):
+        code, out = run_pair(hgd_pair(), profile=P25_PROFILE)
+        self.assertEqual(code, 1, out); self.assertEqual(verdict(out, "D2"), "FAIL", out)
+
+    def test_migrations_are_isolated(self):
+        p = hgd_pair(); E = hgd_entries(p)
+        for other in (P25_MIG, N_MIG, "P2_QUALITY_V02_STAGE", "F5_FY_LABEL_COLLISION"):
+            with self.subTest(mig=other):
+                code, out = self._run(p, E, mig=other)
+                self.assertEqual(code, 3, out)
+
+
+class PathKeyEscapeV213(unittest.TestCase):
+    """v2.13: object keys holding "/" or "~" are single path tokens (RFC 6901 escaping); other keys are unchanged."""
+    DOC = {"a": {"10-KT": 1, "10-KT/A": 2, "x~y": [3, {"p/q": 4}]}, "b": {}}
+
+    def test_flat_escapes_and_round_trips(self):
+        fl = ck.flat(self.DOC)
+        self.assertEqual(sorted(fl), ["/a/10-KT", "/a/10-KT~1A", "/a/x~0y[0]", "/a/x~0y[1]/p~1q", "/b"])
+        self.assertEqual(ck.unflatten(fl), self.DOC)
+        self.assertEqual(ck.get_path(self.DOC, "/a/10-KT~1A"), 2)
+        self.assertEqual(ck.get_path(self.DOC, "/a/x~0y[1]/p~1q"), 4)
+        self.assertIsNone(ck.get_path(self.DOC, "/a/10-KT/A"))
+
+    def test_plain_keys_unchanged(self):
+        d = {"stages": {"growth": {"components": {"revenue_yoy": {"status": "OK"}}}}, "l": [1, {"k": None}]}
+        self.assertEqual(sorted(ck.flat(d)), ["/l[0]", "/l[1]/k", "/stages/growth/components/revenue_yoy/status"])
