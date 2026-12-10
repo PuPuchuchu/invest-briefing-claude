@@ -11,10 +11,16 @@ closing all NYSE Group equity markets for the National Day of Mourning.
 A wrong or missing holiday makes the engine fail closed (STALE / missing
 week bar), never silently wrong.
 
+2026-2028 rows also equal NYSE Group's 2025-12-23 release ("2026, 2027 and
+2028 Holiday and Early Closings Calendar"; checked 2026-12-10).
+
 Coverage (TradingCalendar.coverage_start/end, used by the Massive trade-date
-normalization) spans only VERIFIED years: a year any of whose rows carries a
-source starting with "UNVERIFIED" is loaded (its holidays still apply) but
-is outside coverage, so a trade date in it fails closed.
+normalization) spans only VERIFIED years: a year is verified only when the
+source of every one of its rows is exactly one of VERIFIED_CALENDAR_SOURCES.
+Any other source (unknown, empty, any spelling of UNVERIFIED, extra
+whitespace) leaves the year loaded (its holidays still apply) but outside
+coverage, so a trade date in it fails closed. Adding a source = update the
+allowlist and its test together.
 """
 
 from __future__ import annotations
@@ -24,6 +30,14 @@ from datetime import date, time
 from pathlib import Path
 
 from src.price.calendar import TradingCalendar
+
+# Exact source strings whose rows were checked against an official NYSE
+# publication (see the module docstring). Nothing else counts as verified.
+VERIFIED_CALENDAR_SOURCES = frozenset({
+    "NYSE_GROUP_CALENDAR_2024-11-08",      # 2025-2027 calendar release (2025 rows)
+    "NYSE_CARTER_CLOSURE_2024-12-30",      # 2025-01-09 closure release
+    "NYSE_HOURS_CALENDARS_2026-11-27",     # 2026-2028 rows (= 2025-12-23 release)
+})
 
 DEFAULT_CALENDAR_CSV = Path(__file__).resolve().parents[2] / "data" / "reference" \
     / "us_market_calendar.csv"
@@ -47,15 +61,14 @@ def load_calendar(path: Path = DEFAULT_CALENDAR_CSV) -> TradingCalendar:
                 early[d] = time(int(hh), int(mm))
             else:
                 raise ValueError("UNKNOWN_CALENDAR_KIND")
-            source = row["source"].strip()
-            if not source or source.upper().startswith("UNVERIFIED"):
+            if row["source"] not in VERIFIED_CALENDAR_SOURCES:      # exact match only
                 unverified_years.add(d.year)
-            sources.add(source)
+            sources.add((row["source"] or "").strip())
     if holidays & set(early):
         raise ValueError("DATE_BOTH_HOLIDAY_AND_EARLY_CLOSE")
     version = "us_market_calendar:" + ",".join(sorted(sources))
     # Coverage = every full calendar year that has at least one row (each
-    # listed year carries its complete holiday list) and no unverified row;
+    # listed year carries its complete holiday list) and only allowlisted sources;
     # the verified years must be contiguous. None verified = unknown.
     if years and years != set(range(min(years), max(years) + 1)):
         raise ValueError("CALENDAR_YEAR_GAP")
