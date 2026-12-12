@@ -1815,7 +1815,7 @@ def comp(p, lab, t, m): return p.res[lab][t]["stages"]["growth"]["growth"]["comp
 
 class MigrationAllowanceV24(unittest.TestCase):
     def test_version_is_current(self):
-        self.assertEqual(ck.VERSION, "checker_v2.13")            # B-2 HGD_V1 migration (explicit revision; was v2.12)
+        self.assertEqual(ck.VERSION, "checker_v2.14")            # GCD_V1 migration (explicit revision; was v2.13)
 
     def test_exact_expected_additions_pass(self):
         code, out = run_pair(mig_pair(), profile=mig_profile())
@@ -2339,8 +2339,9 @@ class ExpectedPatchStep246N(unittest.TestCase):
         # v2.9 (explicit revision): the registry gains P2_QUALITY_V02_STAGE; the two earlier migrations are unchanged
         # v2.12 (explicit revision): the registry gains F5_FY_LABEL_COLLISION; the earlier migrations are unchanged
         # v2.13 (explicit revision): the registry gains B2_HGD_V1_HISTORY_GAP; the earlier migrations are unchanged
+        # v2.14 (explicit revision): the registry gains GCD_V1_GROWTH_COMPARABILITY; the earlier migrations are unchanged
         self.assertEqual(sorted(ck.PATCH_MIGRATIONS), sorted([P25_MIG, N_MIG, "P2_QUALITY_V02_STAGE", "F5_FY_LABEL_COLLISION",
-                                                              "B2_HGD_V1_HISTORY_GAP"]))
+                                                              "B2_HGD_V1_HISTORY_GAP", "GCD_V1_GROWTH_COMPARABILITY"]))
         # N-P1 (explicit revision of the N-P0 test): the mirror gains the code together with production growth.py
         self.assertIn(N_UNAVAILABLE, ck.GROWTH_REASON_CODES)
         self.assertEqual(len(ck.GROWTH_REASON_CODES), 9)
@@ -4284,7 +4285,7 @@ class HgdMigrationV213(unittest.TestCase):
         return run_pair(p, profile=n_profile(hgd_entries(p) if entries is None else entries, mig))
 
     def test_registered(self):
-        self.assertEqual(ck.VERSION, "checker_v2.13")
+        self.assertEqual(ck.VERSION, "checker_v2.14")                       # v2.14 (explicit revision; was v2.13)
         self.assertIn(HGD_MIG, ck.PATCH_MIGRATIONS)
         self.assertEqual(ck.GOVERNED_PATCH_SCOPE[HGD_MIG], {"revenue_cagr_3y": ("revenue",)})
         self.assertNotIn(HGD_MIG, ck.GOVERNED_PATCH_STAGE)

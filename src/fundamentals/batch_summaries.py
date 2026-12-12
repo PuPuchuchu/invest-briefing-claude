@@ -213,3 +213,34 @@ __all__ = [
     "growth_summary",
     "sufficiency_summary",
 ]
+
+
+# GCD_V1 summary mirror (DEC-069, spec v2.4 sections 8.1 and 9). Mirrors
+# growth_comparability_diagnostics' constants (equality asserted in tests).
+GCD_STATUSES = frozenset({"INSUFFICIENT_PROVENANCE", "AMBIGUOUS_PERIOD", "BASE_NONPOSITIVE", "BASE_MISMATCH",
+                          "NO_LATER_FILINGS", "CHANGED", "UNCHANGED", "ERROR"})
+GCD_FLAG = "PRIOR_PERIOD_VALUE_CHANGED"
+
+
+def growth_comparability_summary(result: Any) -> dict | None:
+    """{"revenue_cagr_3y": {"status", "flag"}} for a ticker that carries a GCD
+    block, else None (no key in the record). Governance first: when the final
+    (post-relabel) revenue_cagr_3y status is WITHHELD the mirror is
+    {"status": "WITHHELD", "flag": None}; the ticker-file block is never
+    changed. Fail closed on an unregistered status / flag pairing."""
+    stages = result.get("stages") if isinstance(result, dict) else None
+    stage = stages.get("growth_comparability") if isinstance(stages, dict) else None
+    if stage is None:
+        return None
+    block = stage.get("revenue_cagr_3y") if isinstance(stage, dict) else None
+    if not isinstance(block, dict):
+        raise SummaryContractError("GROWTH_COMPARABILITY_BLOCK_MALFORMED")
+    status, flag = block.get("primary_status"), block.get("flag")
+    if status not in GCD_STATUSES:
+        raise SummaryContractError("GROWTH_COMPARABILITY_STATUS_UNREGISTERED")
+    if (flag is not None or status == "CHANGED") and not (status == "CHANGED" and flag == GCD_FLAG):
+        raise SummaryContractError("GROWTH_COMPARABILITY_FLAG_INVALID")
+    final = ((((stages.get("growth") or {}).get("growth") or {}).get("components") or {}).get("revenue_cagr_3y"))
+    if isinstance(final, dict) and final.get("status") == STATUS_WITHHELD:
+        return {"revenue_cagr_3y": {"status": STATUS_WITHHELD, "flag": None}}
+    return {"revenue_cagr_3y": {"status": status, "flag": flag}}
