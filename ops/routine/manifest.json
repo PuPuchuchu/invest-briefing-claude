@@ -1,0 +1,10 @@
+{
+  "manifest_schema": "routine_deployment_manifest_v1",
+  "note": "Copy of the prompt applied by the owner on 2026-12-12 (DEC-069 addendum, Status 68). Contains no price data. The scheduled task's own text is authoritative; this copy is for reproducibility (B7, DEC-070).",
+  "pinned_code_sha": "5aae7c181df3263685dd40e1c49839960be17be2",
+  "prompt_file": "daily_prompt_v2.7.txt",
+  "prompt_sha256": "c79d29502b3c32a2f39291cdf1bab395951789447e37b0c8a52ff4a216a9baa4",
+  "prompt_version": "daily_v2.7",
+  "schedule": "CRON_TZ=Asia/Seoul 10 14 * * 2-6",
+  "scheduled_task_name": "일일 주식 브리핑"
+}
