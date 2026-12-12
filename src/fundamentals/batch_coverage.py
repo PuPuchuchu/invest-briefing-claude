@@ -29,6 +29,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 COVERAGE_SCHEMA_VERSION = "fundamentals_coverage.v1"
+# GCD_V1 (mirrors growth_comparability_diagnostics.DIAGNOSTIC_VERSION / STATUSES; equality asserted in tests --
+# that module is not imported here to keep this module's import chain empty).
+GCD_VERSION = "GCD_V1"
+GCD_STATUSES = ("INSUFFICIENT_PROVENANCE", "AMBIGUOUS_PERIOD", "BASE_NONPOSITIVE", "BASE_MISMATCH",
+                "NO_LATER_FILINGS", "CHANGED", "UNCHANGED", "ERROR")
 
 # The 12 metrics sec_normalizer.normalize_company() returns.
 NORMALIZED_METRICS = (
@@ -301,6 +306,11 @@ def build_coverage(
     }
     # B-2 HGD_V1: diagnosed == sum(by_rule.values()); 6 keys always present
     history_gap = {"diagnosed": 0, "by_rule": {r: 0 for r in ("R1", "R2", "R3", "R4", "R5", "ERROR")}}
+    # GCD_V1 (DEC-069, spec v2.4 section 8.2): C1 eligible = not_applicable + diagnosed, C2 diagnosed = sum(by_status),
+    # C3 flagged = by_status.CHANGED, C4 all 8 keys always present, C6 eligible = OK executions.
+    comparability = {"diagnostic_version": GCD_VERSION, "eligible_record_count": 0, "not_applicable_count": 0,
+                     "diagnosed": 0, "flagged": 0, "by_status": {s: 0 for s in GCD_STATUSES},
+                     "summary_withheld_count": 0}
     for ticker, _ct, result in evaluated:
         if result is None:
             continue
@@ -318,6 +328,21 @@ def build_coverage(
                 _inc(growth_aggregate, agg.get("status") or KEY_ABSENT)
                 for comp in agg.get("withheld_components") or []:
                     _inc(withheld_components, comp)
+        comparability["eligible_record_count"] += 1
+        gcd = ((stages.get("growth_comparability") or {}).get("revenue_cagr_3y"))
+        if gcd is None:
+            comparability["not_applicable_count"] += 1
+        else:
+            gstatus = gcd.get("primary_status") if isinstance(gcd, dict) else None
+            if gstatus not in comparability["by_status"]:
+                raise ValueError("GROWTH_COMPARABILITY_STATUS_UNREGISTERED")
+            comparability["by_status"][gstatus] += 1
+            comparability["diagnosed"] += 1
+            if gstatus == "CHANGED":
+                comparability["flagged"] += 1
+            final = (((stages.get("growth") or {}).get("growth") or {}).get("components") or {}).get("revenue_cagr_3y")
+            if isinstance(final, dict) and final.get("status") == "WITHHELD":
+                comparability["summary_withheld_count"] += 1
         hgd = ((stages.get("data_sufficiency") or {}).get("history_gap_diagnostics") or {}).get("revenue_cagr_3y")
         if isinstance(hgd, dict):
             rule = (hgd.get("classification") or {}).get("rule")
@@ -389,6 +414,7 @@ def build_coverage(
         },
         "data_sufficiency": sufficiency,
         "history_gap_diagnostics": history_gap,
+        "growth_comparability_diagnostics": comparability,
         "debt_tiers": {"total_debt_including_finance_leases": debt_tier2},
         "quality": dict(quality, stage_error_tickers=sorted(quality["stage_error_tickers"])),
         "notes": [

@@ -56,7 +56,7 @@ from src.fundamentals.batch_coverage import (
     render_coverage_markdown,
 )
 from src.fundamentals.orchestrator import SEC_PIT_POLICY_VERSION, sec_filed_cutoff_for
-from src.fundamentals.batch_summaries import growth_summary, sufficiency_summary
+from src.fundamentals.batch_summaries import growth_comparability_summary, growth_summary, sufficiency_summary
 from src.fundamentals import sec_snapshot
 
 BATCH_SCHEMA_VERSION = "fundamentals_batch.v2"
@@ -419,6 +419,13 @@ def _reproducibility_block(
     if hgd_errors:
         reasons.append({"level": OPERATIONAL_REVIEW, "code": "HISTORY_GAP_DIAGNOSTIC_ERROR",
                         "detail": f"{hgd_errors} ticker(s): diagnostic exception isolated."})
+    gcd_errors = sum(
+        1 for r in (results or {}).values()
+        if ((((r or {}).get("stages") or {}).get("growth_comparability") or {}).get("revenue_cagr_3y") or {})
+        .get("primary_status") == "ERROR")
+    if gcd_errors:
+        reasons.append({"level": OPERATIONAL_REVIEW, "code": "GROWTH_COMPARABILITY_DIAGNOSTIC_ERROR",
+                        "detail": f"{gcd_errors} ticker(s): diagnostic exception isolated."})
     for flag in flags:
         reasons.append({"level": OPERATIONAL_REVIEW, "code": str(flag), "detail": "Reported by the caller (provenance)."})
     levels = {r["level"] for r in reasons}
@@ -640,6 +647,9 @@ def run_batch(
             staged["quality"] = _quality_summary(result)
             staged["growth"] = growth_summary(result)
             staged["data_sufficiency"] = sufficiency_summary(result)
+            comparability = growth_comparability_summary(result)
+            if comparability is not None:  # GCD_V1 mirror: present only when the ticker carries a block
+                staged["growth_comparability"] = comparability
             record.update(staged)
             results[ticker] = result
             if output_dir is not None:

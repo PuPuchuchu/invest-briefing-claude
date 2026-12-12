@@ -1,5 +1,11 @@
 """STEP 23 Checker v2.9 (read-only): DEC055 gate materialization + same-date batch pair comparison.
 
+v2.14 (GCD_V1 growth-comparability diagnostic, DEC-069): expected_patch migration GCD_V1_GROWTH_COMPARABILITY -- add
+only: the new /stages/growth_comparability stage (status + the revenue_cagr_3y block, grammar generated from an exact
+mini schema with list limits and registered empty containers), its coverage stage-status counter, the coverage
+/growth_comparability_diagnostics block, the summary stage status and the summary mirror. Governed tickers may carry
+entries only inside the new stage. No new check group (content checks C-2 not approved).
+
 v2.13 (B-2 HGD_V1 history-gap diagnostic): expected_patch migration B2_HGD_V1_HISTORY_GAP -- adds the
 /stages/data_sufficiency/history_gap_diagnostics/revenue_cagr_3y block (add only; grammar generated from an exact
 schema with list limits and registered empty containers), replaces revenue_cagr_3y's reason_code (replace only),
@@ -77,7 +83,7 @@ from __future__ import annotations
 import argparse, ast, copy, hashlib, json, math, os, re, stat, sys, traceback, zipfile
 from datetime import date, timedelta
 
-VERSION = "checker_v2.13"
+VERSION = "checker_v2.14"
 
 
 def pkey(k) -> str:
@@ -568,7 +574,7 @@ def hgd_schema_problems(v, spec, path="") -> list[str]:
         return [] if isinstance(v, str) and HGD_ERROR_CLASS_RE.fullmatch(v) else [f"{path}: not an exception class name"]
     if kind == "list":
         if not isinstance(v, list): return [f"{path}: not a list"]
-        if len(v) > spec[2]: return [f"{path}: more than {spec[2]} item(s)"]
+        if spec[2] is not None and len(v) > spec[2]: return [f"{path}: more than {spec[2]} item(s)"]   # v2.14: None = no limit
         out = []
         for i, x in enumerate(v): out += hgd_schema_problems(x, spec[1], f"{path}[{i}]")
         return out
@@ -630,7 +636,9 @@ def _hgd_paths(spec, toks=()) -> list:
 
 
 def _hgd_tok_rx(toks) -> str:
-    return "".join("/" + re.escape(pkey(v)) if t == "k" else r"\[(" + "|".join(str(i) for i in range(v)) + r")\]" for t, v in toks)
+    # v2.14: a list without a limit (maxlen None) takes any non-negative index
+    return "".join("/" + re.escape(pkey(v)) if t == "k" else (r"\[(0|[1-9][0-9]*)\]" if v is None else
+                   r"\[(" + "|".join(str(i) for i in range(v)) + r")\]") for t, v in toks)
 
 
 def _hgd_grammar() -> dict:
@@ -663,6 +671,71 @@ PATCH_MIGRATIONS[HGD_MIGRATION] = _hgd_grammar()
 # revenue itself is not withheld (GOVERNED_PATCH_SCOPE, the v2.6 rule). A withheld revenue keeps GOVERNANCE_WITHHELD.
 GOVERNED_PATCH_SCOPE[HGD_MIGRATION] = {HGD_METRIC: ("revenue",)}
 GOVERNED_PATCH_EXTRA_PREFIX = {HGD_MIGRATION: HGD_PREFIX}
+
+# v2.14 (GCD_V1 growth-comparability diagnostic, DEC-069; spec v2.4 section 10, C-1 only): expected_patch migration
+# GCD_V1_GROWTH_COMPARABILITY -- add-only. The new /stages/growth_comparability stage (its status and the
+# revenue_cagr_3y block; grammar generated from an exact mini schema with list limits and registered empty
+# containers), the stage status in coverage /stage_status_counts and in summary stage_statuses, the coverage
+# /growth_comparability_diagnostics block and the summary mirror. No content check group is added (C-2 not approved);
+# everything else stays under the existing D checks. Governed tickers may carry entries only inside the new stage.
+GCD_MIGRATION = "GCD_V1_GROWTH_COMPARABILITY"
+GCD_STAGE = "/stages/growth_comparability"
+GCD_PREFIX = GCD_STAGE + "/revenue_cagr_3y"
+GCD_STATUSES = ("INSUFFICIENT_PROVENANCE", "AMBIGUOUS_PERIOD", "BASE_NONPOSITIVE", "BASE_MISMATCH", "NO_LATER_FILINGS",
+                "CHANGED", "UNCHANGED", "ERROR")
+GCD_SECONDARY = ("missing_concept", "missing_period", "missing_companyfacts", "concept_absent", "no_annual_start",
+                 "no_annual_end", "unparseable_filed", "multi_start_date", "multi_value_first_filing",
+                 "non_numeric_start", "non_finite_start", "nonpositive_start")
+GCD_LATER_LIMIT = 20          # spec v2.4 section 5; same_day_alternates has no limit in the spec (maxlen None)
+_GCD_ALTS = _N(("list", ("obj", {"accn": _N(("accn",)), "form": _N(_S)}), None))
+
+
+def _gcd_side(period_key, statuses) -> tuple:
+    return ("obj", {period_key: _N(_DT), "accn": _N(("accn",)), "form": _N(_S), "filed": _N(_S),
+                    "value_status": _N(_E(*statuses)), "same_day_alternates": _GCD_ALTS})
+
+
+GCD_BLOCK = ("obj", {
+    "diagnostic_version": _E("GCD_V1"), "metric": _E("revenue_cagr_3y"), "primary_status": _E(*GCD_STATUSES),
+    "reason": _N(_S), "secondary_reasons": ("list", _E(*GCD_SECONDARY), len(GCD_SECONDARY)),
+    "not_evaluated": ("list", _E(*GCD_SECONDARY), len(GCD_SECONDARY)),
+    "flag": _N(_E("PRIOR_PERIOD_VALUE_CHANGED")), "threshold_pct": _E("5"),
+    "evidence": ("obj", {
+        "provenance_level": _E("REPRODUCTION_CONSISTENT"), "concept": _N(_S), "unit": _N(_S),
+        "sec_filed_cutoff_date": _N(_DT),
+        "start": _gcd_side("start_period_end", ("ok", "non_numeric", "non_finite", "nonpositive")),
+        "end": _gcd_side("end_period_end", ("ok", "non_numeric", "non_finite")),
+        "later": _N(("list", ("obj", {"accn": _N(("accn",)), "form": _N(_S), "filed": _N(_S),
+                                       "value_status": _E("ok", "invalid_value"),
+                                       "invalid_kind": _N(_E("non_numeric", "non_finite")), "d_pct": _N(_S),
+                                       "observation_count": _I, "same_day_alternates": _GCD_ALTS}), GCD_LATER_LIMIT)),
+        "later_count": _N(_I), "valid_later_count": _N(_I), "invalid_later_count": _N(_I),
+        "later_truncated": _N(_B), "max_d_pct": _N(_S),
+        "excluded_nonannual_count_start": _N(_I), "excluded_nonannual_count_end": _N(_I),
+        "excluded_nonannual_count_later": _N(_I), "excluded_form_count_later": _N(_I)}),
+})
+
+
+def _gcd_grammar() -> dict:
+    block = [(GCD_PREFIX + _hgd_tok_rx(t), k) for t, k in _hgd_paths(GCD_BLOCK)]
+    ticker = [re.escape(GCD_STAGE + "/status")] + sorted({rx for rx, _k in block})
+    cov = [r"/stage_status_counts/growth_comparability/OK",
+           r"/growth_comparability_diagnostics/(diagnostic_version|eligible_record_count|not_applicable_count|diagnosed"
+           r"|flagged|summary_withheld_count)",
+           r"/growth_comparability_diagnostics/by_status/" + _alt(GCD_STATUSES)]
+    summ = [r"/records\[\d+\]/stage_statuses/growth_comparability",
+            r"/records\[\d+\]/growth_comparability/revenue_cagr_3y/(status|flag)"]
+    comp = lambda parts: re.compile("|".join(f"^{x}$" for x in parts))
+    containers = [(re.compile("^" + rx + "$"), []) for rx, k in block if k == "list"]
+    # a list path that the schema also allows as a scalar null (spec v2.4 section 5: null = not evaluated)
+    scalar_rx = {rx for rx, k in block if k == "scalar"}
+    nullable = [re.compile("^" + rx + "$") for rx, k in block if k == "list" and rx in scalar_rx]
+    return {"ticker": comp(ticker), "coverage": comp(cov), "summary": comp(summ), "ops": ("add",),
+            "containers": {"ticker": containers, "coverage": {}, "summary": [], "nullable": {"ticker": nullable}}}
+
+
+PATCH_MIGRATIONS[GCD_MIGRATION] = _gcd_grammar()
+GOVERNED_PATCH_STAGE[GCD_MIGRATION] = GCD_STAGE + "/"
 
 
 SUMMARY_FILE = "summary.json"
@@ -2892,6 +2965,9 @@ def _patch_value_problem(v, path, containers=None, kind=None) -> str | None:
             if want is not None and type(v) is type(want) and v == want: return None
             return "value must be a scalar (an empty container only at a registered container path of this migration)"
         if want is not None:
+            # v2.14: a nullable container path (GCD_V1: a list that is null when not evaluated) also takes null
+            if v is None and any(rx.fullmatch(path) for rx in (containers.get("nullable") or {}).get(kind, ())):
+                return None
             return "a registered container path takes only its empty container or ABSENT"
         if isinstance(v, float) and not math.isfinite(v): return "non-finite number"
         if v is None or isinstance(v, (str, bool, int, float)): return None

@@ -225,6 +225,7 @@ from src.fundamentals.finance_lease_evidence_registry import (
 )
 from src.fundamentals.growth import calculate_growth
 from src.fundamentals import history_gap_diagnostics
+from src.fundamentals import growth_comparability_diagnostics
 from src.fundamentals.quality import calculate_quality_v02
 from src.fundamentals import per_share_comparatives
 from src.fundamentals.peer_classification import get_peer_mapping_as_of
@@ -1070,6 +1071,41 @@ def run_fundamentals_pipeline(
                          ticker, type(exc).__name__, where)
         else:
             raise
+
+    # --------------------------------------------------------
+    # STAGE: GROWTH_COMPARABILITY (GCD_V1, DEC-069; final spec v2.4).
+    # Read-only diagnostic of revenue_cagr_3y: was the start-period value
+    # Growth used later restated by 5 % or more? Same inputs as Growth
+    # (gated companyfacts, same parse); raw is only scanned for filed dates
+    # that cannot be interpreted. Present only when revenue_cagr_3y is OK
+    # (stage 1); otherwise the stage key is absent. Isolated like HGD: an
+    # exception becomes an ERROR block (class name only) and changes no
+    # other stage. The stage status is always OK -- a diagnostic ERROR is
+    # carried by the block and counted in coverage / operational_review.
+    # --------------------------------------------------------
+    comparability_block = None
+    try:
+        comparability_block = growth_comparability_diagnostics.diagnose_revenue_cagr_comparability(
+            growth_result=growth_result,
+            revenue_metric=normalized["metrics"].get("revenue"),
+            gated_companyfacts=gated_companyfacts,
+            raw_companyfacts=raw_companyfacts,
+            sec_cutoff=sec_cutoff,
+        )
+    except Exception as exc:  # noqa: BLE001 -- isolated by design (spec v2.4 section 2)
+        if growth_comparability_diagnostics.should_diagnose(growth_result):
+            comparability_block = growth_comparability_diagnostics.error_block(exc, growth_result)
+            frame = traceback.extract_tb(exc.__traceback__)[-1] if exc.__traceback__ else None
+            where = f"{frame.filename.rsplit('/', 1)[-1]}:{frame.lineno}:{frame.name}" if frame else "unknown"
+            _LOG.warning("GCD_ERROR ticker=%s metric=revenue_cagr_3y class=%s at=%s",
+                         ticker, type(exc).__name__, where)
+        else:
+            raise
+    if comparability_block is not None:
+        stages["growth_comparability"] = {
+            "status": STAGE_OK,
+            growth_comparability_diagnostics.METRIC: comparability_block,
+        }
 
     # --------------------------------------------------------
     # STAGE: DATA_SUFFICIENCY (2026-09-29, production-path verification
