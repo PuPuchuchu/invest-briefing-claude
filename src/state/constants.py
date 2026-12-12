@@ -8,9 +8,10 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-STATE_SCHEMA_VERSION = "investment_state_v1"
+STATE_SCHEMA_VERSION = "investment_state_v1.1"
 RECORD_SCHEMA_VERSION = "daily_state_record_v1"
-THRESHOLDS_VERSION = "p5_thresholds_v1"
+# v2 = v1 thresholds unchanged + P6 Market Regime rules (RG-01..05, M-01).
+THRESHOLDS_VERSION = "p5_thresholds_v2"
 
 # --- Quality v0.2 element score (1..5) --------------------------------------
 QUALITY_STRONG_MIN = Decimal("4.0")
@@ -49,6 +50,12 @@ PE_BANDS = {
 RSI_OVERSOLD_MAX = Decimal("30")
 RSI_OVERBOUGHT_MIN = Decimal("70")
 
+# --- P6 Market Regime (v1: index trend + universe breadth) -----------------
+REGIME_TICKER = "SPY"
+REGIME_BREADTH_MIN_N = 10                 # trend-known, fresh universe tickers
+REGIME_BREADTH_SHARE = Decimal("0.5")     # share of UP (or DOWN) tickers
+REGIME_BUY_CAP_RISK_OFF = 2               # M-01: RISK_OFF caps the buy level at 2
+
 # --- Enumerations -----------------------------------------------------------
 PILLAR_READINGS = ("STRONG", "ADEQUATE", "WEAK", "UNKNOWN")
 F_VALUES = ("STRONG", "ADEQUATE", "WEAK")
@@ -60,6 +67,9 @@ RSI_VALUES = ("OVERSOLD", "NORMAL", "OVERBOUGHT")
 RSI_READINGS = RSI_VALUES + ("UNKNOWN",)
 T_BUY_VALUES = ("SUPPORTIVE", "NEUTRAL", "ADVERSE")
 REGIME_READINGS = ("RISK_ON", "NEUTRAL", "RISK_OFF", "UNKNOWN")
+REGIME_RULES = ("RG-01", "RG-02", "RG-03", "RG-04", "RG-05")
+BREADTH_READINGS = ("UP", "DOWN", "MIXED", "UNKNOWN")
+ADJUSTMENT_CODES = ("M-01",)
 V_BASIS_VALUES = ("PE_TTM", "PE_FY", "NONE")
 
 BUY_LABELS = {3: "STRONG_CANDIDATE", 2: "CANDIDATE", 1: "WATCH", 0: "NONE"}

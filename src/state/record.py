@@ -75,7 +75,8 @@ def _level(v: Any, path: str, nullable: bool) -> None:
 
 def _side(obj: Any, path: str, labels: Mapping[int, str]) -> None:
     _keys(obj, path, {"level", "label", "rule_id", "applicable_rule_ids", "limiting_rule_ids",
-                      "level_range", "level_is_lower_bound", "expanded_inputs"})
+                      "level_range", "level_is_lower_bound", "expanded_inputs",
+                      "adjustments"})
     undetermined = obj["level"] is None
     _level(obj["level"], f"{path}.level", nullable=True)
     _str(obj["label"], f"{path}.label", allowed=set(labels.values()) | {C.UNDETERMINED})
@@ -101,6 +102,9 @@ def _side(obj: Any, path: str, labels: Mapping[int, str]) -> None:
         _fail(f"{path}.level_is_lower_bound", "not a bool")
     _strlist(obj["expanded_inputs"], f"{path}.expanded_inputs", allowed=_EXPANDED,
              sorted_unique=False)
+    _strlist(obj["adjustments"], f"{path}.adjustments", allowed=set(C.ADJUSTMENT_CODES))
+    if obj["adjustments"] and (undetermined or labels is C.SELL_LABELS):
+        _fail(f"{path}.adjustments", "regime adjustments apply to evaluated buy levels only")
 
 
 def validate_state(state: Any) -> None:
@@ -121,10 +125,15 @@ def validate_state(state: Any) -> None:
     _keys(pl, f"{p}.pillars", {"quality", "growth", "fundamentals", "valuation", "trend",
                                "rsi", "regime"})
     for name, allowed in (("quality", C.PILLAR_READINGS), ("fundamentals", C.PILLAR_READINGS),
-                          ("trend", C.TREND_READINGS), ("rsi", C.RSI_READINGS),
-                          ("regime", C.REGIME_READINGS)):
+                          ("trend", C.TREND_READINGS), ("rsi", C.RSI_READINGS)):
         _keys(pl[name], f"{p}.pillars.{name}", {"raw_state"})
         _str(pl[name]["raw_state"], f"{p}.pillars.{name}.raw_state", allowed=set(allowed))
+    rg = pl["regime"]
+    _keys(rg, f"{p}.pillars.regime", {"raw_state", "rule_id", "index_trend", "breadth"})
+    _str(rg["raw_state"], f"{p}.pillars.regime.raw_state", allowed=set(C.REGIME_READINGS))
+    _str(rg["rule_id"], f"{p}.pillars.regime.rule_id", allowed=set(C.REGIME_RULES), nullable=True)
+    _str(rg["index_trend"], f"{p}.pillars.regime.index_trend", allowed=set(C.TREND_READINGS))
+    _str(rg["breadth"], f"{p}.pillars.regime.breadth", allowed=set(C.BREADTH_READINGS))
     _keys(pl["growth"], f"{p}.pillars.growth", {"raw_state", "excluded"})
     _str(pl["growth"]["raw_state"], f"{p}.pillars.growth.raw_state", allowed=set(C.PILLAR_READINGS))
     _strlist(pl["growth"]["excluded"], f"{p}.pillars.growth.excluded", rx=_EXCLUDED)
