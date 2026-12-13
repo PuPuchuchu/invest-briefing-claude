@@ -407,6 +407,7 @@ def expand_side(side: str, f: str, v: str, trend: str, rsi: str) -> dict:
         "level_range": [lo, hi],
         "level_is_lower_bound": lo != hi,
         "expanded_inputs": expanded,
+        "adjustments": [],
     }
 
 
@@ -414,7 +415,7 @@ def undetermined_side() -> dict:
     return {
         "level": None, "label": C.UNDETERMINED, "rule_id": None,
         "applicable_rule_ids": [], "limiting_rule_ids": [], "level_range": None,
-        "level_is_lower_bound": False, "expanded_inputs": [],
+        "level_is_lower_bound": False, "expanded_inputs": [], "adjustments": [],
     }
 
 
@@ -452,6 +453,54 @@ def confidence(reasons: Sequence[str], blocked: bool) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# P6 Market Regime (v1): index trend + universe breadth, explicit rules
+# ---------------------------------------------------------------------------
+
+
+def read_breadth(universe_trends: Sequence[str]) -> str:
+    """UP/DOWN when at least half of the trend-known tickers share it."""
+    known = [t for t in universe_trends if t in C.TREND_VALUES]
+    n = len(known)
+    if n < C.REGIME_BREADTH_MIN_N:
+        return "UNKNOWN"
+    up = Decimal(known.count("UP")) / n
+    down = Decimal(known.count("DOWN")) / n
+    if up >= C.REGIME_BREADTH_SHARE and down < C.REGIME_BREADTH_SHARE:
+        return "UP"
+    if down >= C.REGIME_BREADTH_SHARE and up < C.REGIME_BREADTH_SHARE:
+        return "DOWN"
+    return "MIXED"
+
+
+def regime_rule(index_trend: str, breadth: str) -> tuple[str, str]:
+    """(rule_id, regime). Rows are mutually exclusive and cover every input."""
+    if index_trend not in C.TREND_VALUES:
+        return "RG-01", "UNKNOWN"
+    if index_trend == "DOWN" and breadth in ("DOWN", "UNKNOWN"):
+        return "RG-02", "RISK_OFF"
+    if index_trend == "UP" and breadth == "UP":
+        return "RG-03", "RISK_ON"
+    if index_trend == "DOWN":
+        return "RG-04", "NEUTRAL"           # index down, breadth UP or MIXED
+    return "RG-05", "NEUTRAL"               # index UP (breadth not UP) or MIXED
+
+
+def apply_regime(buy: dict, regime: str) -> dict:
+    """M-01: RISK_OFF caps every buy completion at REGIME_BUY_CAP_RISK_OFF.
+    Sell levels are never changed by the regime."""
+    cap = C.REGIME_BUY_CAP_RISK_OFF
+    if regime != "RISK_OFF" or buy["level_range"][1] <= cap:
+        return buy
+    out = dict(buy)
+    lo, hi = min(buy["level_range"][0], cap), min(buy["level_range"][1], cap)
+    out["level"], out["level_range"] = lo, [lo, hi]
+    out["label"] = C.BUY_LABELS[lo]
+    out["level_is_lower_bound"] = lo != hi
+    out["adjustments"] = ["M-01"]
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Whole-ticker evaluation
 # ---------------------------------------------------------------------------
 
@@ -480,6 +529,11 @@ class StateInputs:
     quality_balance_dates_consistent: Any = None
     growth_components: Optional[Mapping] = None
     gcd_status: Optional[str] = None
+    # P6 (computed once per run from the index and the universe)
+    regime: str = "UNKNOWN"
+    regime_rule_id: Optional[str] = None
+    regime_index_trend: str = "UNKNOWN"
+    regime_breadth: str = "UNKNOWN"
     extra_reasons: tuple = ()
 
 
@@ -504,7 +558,15 @@ def evaluate(inp: StateInputs) -> dict:
         reasons.append("PILLAR_UNKNOWN:trend")
     if rsi == "UNKNOWN":
         reasons.append("PILLAR_UNKNOWN:rsi")
-    reasons.append(C.REGIME_UNAVAILABLE)
+    # Regime classification and regime-input completeness are kept apart:
+    # REGIME_UNAVAILABLE is removed only when the regime is known AND both
+    # of its inputs (index trend, breadth) are known (GPT P6 review A).
+    if inp.regime not in C.REGIME_READINGS or inp.regime == "UNKNOWN":
+        reasons.append(C.REGIME_UNAVAILABLE)
+    elif inp.regime_index_trend not in C.TREND_VALUES:
+        reasons.append(f"{C.REGIME_UNAVAILABLE}:index_trend")
+    elif inp.regime_breadth not in ("UP", "DOWN", "MIXED"):
+        reasons.append(f"{C.REGIME_UNAVAILABLE}:breadth")
 
     blockers = []
     if not inp.price_present:
@@ -524,7 +586,7 @@ def evaluate(inp: StateInputs) -> dict:
     if blocked:
         buy, sell, cfs = undetermined_side(), undetermined_side(), []
     else:
-        buy = expand_side("buy", f, v, trend, rsi)
+        buy = apply_regime(expand_side("buy", f, v, trend, rsi), inp.regime)
         sell = expand_side("sell", f, v, trend, rsi)
         if buy["level_is_lower_bound"] or sell["level_is_lower_bound"]:
             reasons.append("LEVEL_LOWER_BOUND:levels")
@@ -554,7 +616,10 @@ def evaluate(inp: StateInputs) -> dict:
                           "band_set": g.reading if basis != "NONE" else "NONE"},
             "trend": {"raw_state": trend},
             "rsi": {"raw_state": rsi},
-            "regime": {"raw_state": "UNKNOWN"},
+            "regime": {"raw_state": inp.regime if inp.regime in C.REGIME_READINGS else "UNKNOWN",
+                       "rule_id": inp.regime_rule_id,
+                       "index_trend": inp.regime_index_trend,
+                       "breadth": inp.regime_breadth},
         },
         "buy": buy,
         "sell": sell,
