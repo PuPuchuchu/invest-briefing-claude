@@ -19,7 +19,10 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping, Optional
 
-from .investment_state import StateInputs
+from dataclasses import replace
+
+from . import constants as C
+from .investment_state import StateInputs, read_breadth, read_trend, regime_rule
 
 
 def _get(obj: Any, *path: str) -> Any:
@@ -123,3 +126,27 @@ def build_inputs(ticker: str, evaluation_date: str, summary_record: Optional[Map
         growth_components=comps, gcd_status=gcd if isinstance(gcd, str) else None,
         extra_reasons=tuple(extra),
     )
+
+
+def _fresh_trend(result: Any) -> str:
+    if not isinstance(result, Mapping) or "error" in result:
+        return "UNKNOWN"
+    if _get(result, "freshness", "status") != "FRESH":
+        return "UNKNOWN"
+    facts = {f.get("metric"): f for f in (result.get("facts") or []) if isinstance(f, Mapping)}
+    return read_trend(facts.get("PRICE_VS_SMA50_PCT"), facts.get("PRICE_VS_SMA200_PCT"))
+
+
+def compute_regime(index_result: Optional[Mapping],
+                   universe_results: Mapping[str, Mapping]) -> dict:
+    """P6 v1: index (SPY) trend + breadth of the universe's fresh trends."""
+    index_trend = _fresh_trend(index_result)
+    breadth = read_breadth([_fresh_trend(r) for t, r in sorted(universe_results.items())
+                            if t != C.REGIME_TICKER])
+    rid, regime = regime_rule(index_trend, breadth)
+    return {"regime": regime, "regime_rule_id": rid, "regime_index_trend": index_trend,
+            "regime_breadth": breadth}
+
+
+def with_regime(inp: StateInputs, regime: Mapping) -> StateInputs:
+    return replace(inp, **regime)

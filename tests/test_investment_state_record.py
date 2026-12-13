@@ -107,12 +107,14 @@ def test_levels_reproducible_from_recorded_states_only():
                 good_inputs(ticker="C", rsi=None, pe_ttm=None, pe_fy=None),
                 good_inputs(ticker="D", quality_score=2.0)]
     rec = json.loads(serialize_record(record_of(*[S.evaluate(v) for v in variants])))
-    assert rec["identity"]["thresholds_version"] == "p5_thresholds_v1"
+    assert rec["identity"]["thresholds_version"] == "p5_thresholds_v2"
     for st in rec["states"]:
         p = st["pillars"]
         for side in ("buy", "sell"):
             again = S.expand_side(side, p["fundamentals"]["raw_state"], p["valuation"]["raw_state"],
                                   p["trend"]["raw_state"], p["rsi"]["raw_state"])
+            if side == "buy":
+                again = S.apply_regime(again, p["regime"]["raw_state"])
             assert again == st[side]
 
 
@@ -225,7 +227,7 @@ def test_cli_end_to_end_prints_counts_only(tmp_path):
                         "--prompt-sha256", SHA64, "--out", str(out)],
                        cwd=ROOT, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
-    assert r.stdout.strip() == "STATE_RECORD tickers=3 evaluated=1 undetermined=2"
+    assert r.stdout.strip() == "STATE_RECORD tickers=3 evaluated=1 undetermined=2 regime_known=no"
     rec = json.loads(out.read_text())
     validate_record(rec)
     assert [s["ticker"] for s in rec["states"]] == ["AAA", "ERR", "EXC"]
@@ -240,3 +242,18 @@ def test_routine_manifest_hash_matches_prompt_copy():
     assert hashlib.sha256(body).hexdigest() == m["prompt_sha256"]
     assert m["prompt_version"] in body.decode("utf-8").splitlines()[0]
     assert m["pinned_code_sha"] in body.decode("utf-8")
+
+
+def test_routine_v28_template_manifest():
+    import re
+    m = json.loads((ROOT / "ops/routine/manifest_v2.8.json").read_text(encoding="utf-8"))
+    body = (ROOT / "ops/routine" / m["template_file"]).read_bytes()
+    assert hashlib.sha256(body).hexdigest() == m["template_sha256"]
+    text = body.decode("utf-8")
+    assert "PROMPT_VERSION=daily_v2.8" in text.splitlines()[0]
+    assert re.search(r"\b[0-9a-f]{40}\b", text) is None          # no pinned SHA inside
+    assert re.search(r"\b[0-9a-f]{64}\b", text) is None          # no own hash inside
+    for ph in m["placeholders"]:
+        assert ph in text
+    # the shadow step calls the runner with the allowed identity format
+    assert "scripts/run_investment_state.py" in text and "--prompt-version daily_v2.8" in text

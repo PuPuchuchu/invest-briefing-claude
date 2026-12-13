@@ -1,0 +1,15 @@
+{
+  "manifest_schema": "routine_deployment_manifest_v1",
+  "note": "The deployed prompt is this template with the three placeholders filled. Its record carries code_sha and prompt_sha256 = template_sha256, so the run is reproducible from this file plus the code SHA without the prompt containing its own hash. Contains no price data.",
+  "placeholders": {
+    "{CODE_SHA_SHORT}": "first 7 characters of {CODE_SHA}",
+    "{CODE_SHA}": "full merge commit SHA that the routine pins",
+    "{TEMPLATE_SHA256}": "template_sha256 above"
+  },
+  "prompt_version": "daily_v2.8",
+  "schedule": "CRON_TZ=Asia/Seoul 10 14 * * 2-6",
+  "scheduled_task_name": "일일 주식 브리핑",
+  "status": "TEMPLATE — not deployed; deployment needs separate owner approval (DEC-070)",
+  "template_file": "daily_prompt_v2.8_template.txt",
+  "template_sha256": "9512b1d654d6c07b390d770b01e2dcffac0b7fc335032bb5b8f430fa9c5d14a9"
+}

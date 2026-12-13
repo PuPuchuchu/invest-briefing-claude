@@ -1,0 +1,15 @@
+{
+  "manifest_schema": "routine_deployment_manifest_v1",
+  "note": "v2.8 plus a fourth price batch for SPY (P6 market regime input, never shown) and --regime-json in Step 4b. Contains no price data.",
+  "placeholders": {
+    "{CODE_SHA_SHORT}": "first 7 characters of {CODE_SHA}",
+    "{CODE_SHA}": "full merge commit SHA that the routine pins",
+    "{TEMPLATE_SHA256}": "template_sha256 above"
+  },
+  "prompt_version": "daily_v2.9",
+  "schedule": "CRON_TZ=Asia/Seoul 10 14 * * 2-6",
+  "scheduled_task_name": "일일 주식 브리핑",
+  "status": "TEMPLATE — not deployed; deployment needs separate owner approval",
+  "template_file": "daily_prompt_v2.9_template.txt",
+  "template_sha256": "974157f02e1c351f9940e79dd195f14c0579c7bb88636583cd99ff1f5d2bf20c"
+}
