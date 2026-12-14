@@ -158,7 +158,7 @@ def test_cli_with_regime_json(tmp_path):
                        cwd=ROOT, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     # breadth needs 10 fresh tickers -> UNKNOWN; index UP -> RG-05 NEUTRAL (known)
-    assert r.stdout.strip().endswith("regime_known=yes")
+    assert "regime_known=yes" in r.stdout and r.stdout.strip().endswith("contract_mismatch=0")
     rec = json.loads(out.read_text())
     assert "SPY" not in [s["ticker"] for s in rec["states"]]
     assert rec["states"][0]["pillars"]["regime"]["rule_id"] == "RG-05"

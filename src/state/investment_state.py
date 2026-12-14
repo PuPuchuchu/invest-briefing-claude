@@ -16,6 +16,7 @@ Standard library only; no ``src.*`` imports.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal, InvalidOperation
@@ -40,6 +41,21 @@ def to_decimal(value: Any) -> Optional[Decimal]:
     except (InvalidOperation, ValueError):
         return None
     return d if d.is_finite() else None
+
+
+_ENGINE_DECIMAL = re.compile(r"^-?[0-9]+(\.[0-9]+)?$")
+
+
+def fact_decimal(value: Any) -> Optional[Decimal]:
+    """A price-engine fact value as Decimal.
+
+    The price engine serializes fact values as fixed-point decimal strings
+    (``src.price.result._round`` -> e.g. "40.6", "-2.12"); JSON numbers are
+    also accepted. Anything else (other text, exponents, NaN, bool) is None.
+    """
+    if isinstance(value, str):
+        return Decimal(value) if _ENGINE_DECIMAL.match(value) else None
+    return to_decimal(value)
 
 
 def parse_iso_date(value: Any) -> Optional[date]:
@@ -238,7 +254,7 @@ def _read_pe(fact: Any) -> tuple[str, Optional[Decimal], list[str]]:
     interp = fact.get("interpretability")
     if interp == "NOT_MEANINGFUL":
         return "NOT_MEANINGFUL", None, []
-    pe = to_decimal(fact.get("value"))
+    pe = fact_decimal(fact.get("value"))
     if interp != "MEANINGFUL" or pe is None or pe <= 0:
         return "UNAVAILABLE", None, [f"INPUT_CONTRACT_MISMATCH:{fact.get('metric', 'PE')}"]
     return "VALUE", pe, []
@@ -270,7 +286,7 @@ def _fact_value(fact: Any) -> Optional[Decimal]:
         return None
     if fact.get("interpretability") == "NOT_MEANINGFUL":
         return None
-    return to_decimal(fact.get("value"))
+    return fact_decimal(fact.get("value"))
 
 
 def read_trend(sma50_pct: Any, sma200_pct: Any) -> str:

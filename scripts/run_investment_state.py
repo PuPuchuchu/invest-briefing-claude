@@ -61,9 +61,11 @@ def main(argv=None) -> int:
                           prompt_sha256=a.prompt_sha256, states=states)
     write_record(record, a.out)
     evaluated = sum(1 for s in states if s["status"] == "EVALUATED")
+    mismatch = sum(1 for s in states if any(r.startswith("INPUT_CONTRACT_MISMATCH")
+                                            for r in s["confidence"]["reasons"]))
     print(f"STATE_RECORD tickers={len(states)} evaluated={evaluated} "
           f"undetermined={len(states) - evaluated} regime_known="
-          f"{'yes' if regime['regime'] != 'UNKNOWN' else 'no'}")
+          f"{'yes' if regime['regime'] != 'UNKNOWN' else 'no'} contract_mismatch={mismatch}")
     return 0
 
 
