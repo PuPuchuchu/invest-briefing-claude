@@ -391,9 +391,10 @@ def test_valuation_special_states():
     v, basis, r = S.read_valuation(pe(None, status="MISSING", interp=None),
                                    pe(12, metric="PE_FY"), "ADEQUATE")
     assert (v, basis) == ("ATTRACTIVE", "PE_FY") and "PE_FY_FALLBACK:valuation" in r
-    for bad in (0, -5, float("nan"), "12"):
+    for bad in (0, -5, float("nan"), "abc", "1e3", "0.00"):
         v, basis, r = S.read_valuation(pe(bad), None, "ADEQUATE")
         assert v == "UNKNOWN" and "INPUT_CONTRACT_MISMATCH:PE_TTM" in r
+    assert S.read_valuation(pe("12.00"), None, "ADEQUATE")[0] == "ATTRACTIVE"   # engine string
     v, _, r = S.read_valuation(pe(20, interp=None), None, "ADEQUATE")
     assert v == "UNKNOWN"
 

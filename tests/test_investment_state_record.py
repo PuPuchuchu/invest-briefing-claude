@@ -227,7 +227,7 @@ def test_cli_end_to_end_prints_counts_only(tmp_path):
                         "--prompt-sha256", SHA64, "--out", str(out)],
                        cwd=ROOT, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
-    assert r.stdout.strip() == "STATE_RECORD tickers=3 evaluated=1 undetermined=2 regime_known=no"
+    assert r.stdout.strip() == "STATE_RECORD tickers=3 evaluated=1 undetermined=2 regime_known=no contract_mismatch=0"
     rec = json.loads(out.read_text())
     validate_record(rec)
     assert [s["ticker"] for s in rec["states"]] == ["AAA", "ERR", "EXC"]
