@@ -123,6 +123,16 @@ def test_cli_ok_and_refused(tmp_path):
 
 
 def test_current_committed_baseline_is_a_valid_previous():
+    """Structural check only -- the size grows with each reviewed refresh, so it
+    is not pinned here (DEC-071 R4). It must stay a usable 'previous'."""
     prev = json.loads((ROOT / ".github/ci/full_suite_baseline.json").read_text())
-    assert prev["schema_version"] == 2 and prev["protected"]["tests"] == 11
-    assert prev["protected"]["failed"] == 2 and len(prev["tests"]) == 1139
+    assert prev["schema_version"] == 2 and isinstance(prev["known_failures"], dict)
+    assert prev["protected"]["tests"] == 11 and prev["protected"]["failed"] == 2
+    assert len(prev["tests"]) >= 1139                         # never smaller than DEC-031
+    assert not any(MARK in t for t in prev["tests"])          # protected never named
+    prov = prev.get("provenance")
+    if prov is not None:                                      # generated baselines
+        c = prov["counts"]
+        assert c["total"] == len(prev["tests"]) and c["removed"] == 0
+        assert c["retained"] + c["added"] == c["total"]
+        assert prov["source_run_id"].isdigit() and len(prov["report_zip_sha256"]) == 64
