@@ -1,0 +1,104 @@
+name: Gate B Calibration
+
+# Gate B simulation (pre-registration v6.9 final). Synthetic data only: no API
+# keys, no secrets, no market data. numpy is installed only here; the
+# measurement path stays standard-library only.
+#
+# - pull_request: runs the Gate B test files with numpy (sim tests included).
+# - workflow_dispatch: runs one cell (or a shard of it) and uploads the JSON
+#   summary as an artifact. G2a = area 4, v 0, S0, combo 7 (T160, rho 0.6, D20).
+#   Area 3 (stage-2 official confirmation) is refused here.
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "src/gateb/**"
+      - "tests/test_gateb_*.py"
+      - "scripts/run_gateb_calibration.py"
+      - ".github/workflows/gateb-calibration.yml"
+  workflow_dispatch:
+    inputs:
+      area:
+        description: "Random-number area (4 = sensitivity / G2a timing; 2 = stage 1)"
+        default: "4"
+      v:
+        description: "Variant within the area (area 4: 0 = G2a timing)"
+        default: "0"
+      sid:
+        description: "Scenario id (S0..S8, R1..R3, R1x, R3x, R23x)"
+        default: "S0"
+      combo:
+        description: "Combination index 0..11 (7 = T160, rho 0.6, D 20)"
+        default: "7"
+      reps_from:
+        default: "0"
+      reps_to:
+        default: "10000"
+      b_inner:
+        default: "999"
+      block_len:
+        default: "20"
+
+permissions:
+  contents: read
+
+jobs:
+  gateb-tests:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pytest and numpy
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest "numpy==2.2.6"
+      - name: Run Gate B tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          pytest -q tests/test_gateb_rng_constants.py tests/test_gateb_signals.py \
+            tests/test_gateb_stats.py tests/test_gateb_outcomes_core.py \
+            tests/test_gateb_redact.py tests/test_gateb_sim.py \
+            tests/test_gateb_v69.py tests/test_gateb_sim69.py
+
+  gateb-cell:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install numpy
+        run: |
+          python -m pip install --upgrade pip
+          pip install "numpy==2.2.6"
+      - name: Run cell
+        env:
+          AREA: ${{ inputs.area }}
+          VAR: ${{ inputs.v }}
+          SID: ${{ inputs.sid }}
+          COMBO: ${{ inputs.combo }}
+          REPS_FROM: ${{ inputs.reps_from }}
+          REPS_TO: ${{ inputs.reps_to }}
+          B_INNER: ${{ inputs.b_inner }}
+          BLOCK_LEN: ${{ inputs.block_len }}
+        run: |
+          python scripts/run_gateb_calibration.py v69-cell --area "$AREA" --v "$VAR" \
+            --sid "$SID" --combo "$COMBO" --r-from "$REPS_FROM" --r-to "$REPS_TO" \
+            --b-inner "$B_INNER" --block-len "$BLOCK_LEN" --out gateb-cell.json
+      - name: Upload summary
+        uses: actions/upload-artifact@v4
+        with:
+          name: gateb-cell-a${{ inputs.area }}-v${{ inputs.v }}-${{ inputs.sid }}-${{ inputs.combo }}-${{ inputs.reps_from }}
+          path: gateb-cell.json
