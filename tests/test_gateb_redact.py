@@ -80,7 +80,7 @@ def test_no_print_in_gateb_package():
 
 
 def test_measurement_modules_do_not_import_numpy():
-    for name in ("constants", "rng", "signals", "stats", "outcomes_core", "redact"):
+    for name in ("constants", "rng", "signals", "stats", "outcomes_core", "redact", "v69"):
         tree = ast.parse((GATEB / f"{name}.py").read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from fractions import Fraction
 
-PREREG_VERSION = "v6.8"
+PREREG_VERSION = "v6.9"
 
 # Questions and family (§3.2)
 QUESTIONS = ("B1", "B2", "B3")

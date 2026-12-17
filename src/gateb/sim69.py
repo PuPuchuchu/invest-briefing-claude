@@ -1,0 +1,531 @@
+"""Gate B v6.9 simulation layer (pre-registration v6.9 final, §5.0, §5.2, §6.7, §7.2, §7.5).
+
+Builds on the v6.8 data generator in sim.py (unchanged model) and adds:
+- random-number tuples (area, v, s, g, r, u) and their domains (§5.2)
+- paired evaluation of C_MAXT, A_HOLM, A_BONF with v69.evaluate_v69 (§6.7 stage 1)
+- numpy C-statistics equal to v69.c_boot_python (equivalence-tested)
+- calibration with E / N_x / N_c sets, chunk rule, Newton, grid and restart (§7.2)
+- K list, true-null subsets, per-cell and simultaneous Clopper-Pearson bounds,
+  outcome-dependent-branch tallies, stage-1 selection and stage-2 preflight checks.
+
+Synthetic data only. The legacy v6.8 entry points in sim.py (integer seed formula,
+CALIB_KEY 99) are retired for official runs (areas 0 and 99).
+
+Error counting rule (agreed in the G1 r2 review): simulation mdFWER, power and
+DE count the `rejected` flag of evaluate_v69, i.e. the rejection before any
+downgrade (IMPRECISE, BRANCH_UNVERIFIED). Downgrades only remove rejections, so
+this never undercounts errors.
+
+Code identity (agreed): the stage-1 selection record and the stage-2 preflight
+hash constants, rng, stats, v69, sim and sim69 (v69.STAT_MODULES) so that a
+change of the data generator between the stages also stops stage 2.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from dataclasses import dataclass, field
+from fractions import Fraction
+from typing import Sequence
+
+import numpy as np
+
+from . import constants as C
+from . import stats as S
+from . import v69 as V
+from . import sim
+
+# ---------------------------------------------------------------------------
+# §5.2 areas and tuples
+
+AREA_STAGE1, AREA_STAGE2, AREA_SENS, AREA_CALIB = 2, 3, 4, 5
+RETIRED_AREAS = (0, 1, 99)
+STAGE1_R = (1000, 3000)
+STAGE1_REPS = 2000
+STAGE2_R = (0, 10_000)
+U_DATA, U_BOOT = 0, 1
+TUPLE_RULE = ("SeedSequence(entropy=20261216, spawn_key=(area, v, s, g, r, u)); "
+              "u=0 -> PCG64 data; u=1 -> generate_state(1, uint64)[0] splitmix64 seed")
+PROCEDURE_ORDER = V.PROCEDURES_V69          # C_MAXT -> A_HOLM -> A_BONF
+
+
+def seed_sequence(area: int, v: int, s: int, g: int, r: int, u: int) -> np.random.SeedSequence:
+    if area in RETIRED_AREAS:
+        raise ValueError("retired random-number area")
+    for x in (area, v, s, g, r, u):
+        if not (type(x) is int and x >= 0):
+            raise ValueError("tuple elements must be non-negative ints")
+    if u not in (U_DATA, U_BOOT):
+        raise ValueError("u must be 0 (data) or 1 (bootstrap)")
+    return np.random.SeedSequence(C.SIM_SEED, spawn_key=(area, v, s, g, r, u))
+
+
+def data_rng(area, v, s, g, r) -> np.random.Generator:
+    return np.random.Generator(np.random.PCG64(seed_sequence(area, v, s, g, r, U_DATA)))
+
+
+def boot_seed(area, v, s, g, r) -> int:
+    return int(seed_sequence(area, v, s, g, r, U_BOOT).generate_state(1, np.uint64)[0])
+
+
+def check_r_range(area: int, r: int) -> None:
+    if area == AREA_STAGE1 and not (STAGE1_R[0] <= r < STAGE1_R[1]):
+        raise ValueError("area 2 (stage 1) uses r in [1000, 3000)")
+    if area == AREA_STAGE2 and not (STAGE2_R[0] <= r < STAGE2_R[1]):
+        raise ValueError("area 3 (stage 2) uses r in [0, 10000)")
+
+
+# ---------------------------------------------------------------------------
+# §5.0 index, subsets, K
+
+def true_null_subset(sc: sim.Scenario) -> frozenset:
+    return frozenset(q for q, d in zip(C.QUESTIONS, sc.targets) if d == 0)
+
+
+NONEMPTY_SUBSETS = tuple(frozenset(x) for x in (
+    ("B1", "B2", "B3"), ("B2", "B3"), ("B1", "B3"), ("B1", "B2"), ("B3",), ("B2",), ("B1",)))
+
+
+def k_cells(excluded: Sequence[tuple]) -> list:
+    """K = the 228 candidate cells (s 0-18, g 0-11) minus excluded (s, g)."""
+    ex = set(map(tuple, excluded))
+    allc = [(s, g) for s in range(len(sim.SCENARIOS)) for g in range(len(sim.COMBOS))]
+    if not ex <= set(allc):
+        raise ValueError("excluded cells must be candidate cells")
+    return [c for c in allc if c not in ex]
+
+
+def k_sha256(cells: Sequence[tuple]) -> str:
+    return hashlib.sha256(json.dumps(sorted(map(list, cells))).encode("ascii")).hexdigest()
+
+
+def subsets_covered(cells: Sequence[tuple]) -> dict:
+    """Number of K cells per non-empty true-null subset (all must be >= 1, §5.0)."""
+    cnt = {sub: 0 for sub in NONEMPTY_SUBSETS}
+    for s, _g in cells:
+        sub = true_null_subset(sim.SCENARIOS[s])
+        if sub in cnt:
+            cnt[sub] += 1
+    return cnt
+
+
+# ---------------------------------------------------------------------------
+# Data set with v6.9 tuples (model identical to sim.make_dataset)
+
+def make_dataset(sc: sim.Scenario, g: int, r: int, params: sim.EffectParams, *, area: int,
+                 v: int = 0, kappa: float = sim.KAPPA) -> sim.Dataset:
+    check_r_range(area, r)
+    s = sim.scenario_index(sc.sid)
+    rng = data_rng(area, v, s, g, r)
+    t_len, rho, d = sim.COMBOS[g]
+    n_lv = t_len + C.HOLD_DAYS - 1
+    buy = sim.level_paths(rng, 1, n_lv, d)
+    sell = sim.level_paths(rng, 1, n_lv, d)
+    shocks = sim.draw_shocks(rng, 1, sim.PRE + n_lv)
+    sm = sim.build_samples(sim.prices(shocks, buy, sell, rho, params, kappa), buy, sell, t_len)
+    excl_b1 = excl_sell = excl_b3 = None
+    if sc.real_exclusion:
+        dirn = 0 if sc.real_exclusion == "R1" else 1
+        cand = np.nonzero(sm.direction == dirn)[0]
+        pick = rng.choice(cand, size=int(round(sim.REAL_EXCLUSION_SHARE * len(cand))), replace=False)
+        mask = np.zeros(len(sm.level), dtype=bool)
+        mask[pick] = True
+        if sc.real_exclusion == "R1":
+            excl_b1 = mask
+        elif sc.real_exclusion == "R23":
+            excl_sell = mask
+        else:
+            excl_b3 = mask
+    days, excluded = sim.day_vectors(sm, t_len, excl_b1, excl_sell, excl_b3)
+    pre = S.preconditions(days, excluded, t_len)
+    testable = {q: pre[q][0] for q in C.QUESTIONS}
+    reasons = {q: pre[q][1] for q in C.QUESTIONS}
+    if sc.designated_untestable:
+        testable[sc.designated_untestable] = False
+        reasons[sc.designated_untestable] = "DESIGNATED"
+    tot = S.sum_days(days)
+    return sim.Dataset(days=days, excluded=excluded, testable_pre=testable, reasons=reasons,
+                       group_sizes={slot: S._ne(tot, *slot)[0] for slot in S.SLOTS},
+                       ge2_share=(0.0, 0.0), both_ge2_share=0.0, b3_base_rate=None)
+
+
+# ---------------------------------------------------------------------------
+# numpy C statistics (same definition as v69.c_stat / c_boot_python)
+
+def c_boot_np(days, qs, seed, block_len, reps):
+    """Per question (d*, se*, zero*) lists over replicates `reps`.
+
+    W_t in int64 (exact; |W| < 2^63 for these sizes, checked); zero test on W
+    exactly; S_W and se in float64 from the exact W (agrees with the pure-Python
+    integer path to rounding, equivalence-tested).
+    """
+    t_len = len(days)
+    reps = list(reps)
+    arr = np.asarray(days, dtype=np.int64)
+    n_blocks = -(-t_len // block_len)
+    starts = sim.block_starts_np(seed, max(reps) + 1, n_blocks, t_len)[reps]
+    idx = ((starts[:, :, None] + np.arange(block_len)[None, None, :]) % t_len)
+    idx = idx.reshape(len(reps), n_blocks * block_len)[:, :t_len]
+    return c_stats_np(arr[idx], qs, block_len)
+
+
+def c_stats_np(x, qs, block_len=C.BLOCK_LENGTH):
+    """C statistics for already resampled day arrays x of shape (R, T, 12)."""
+    t_len = x.shape[1]
+    out = {}
+    for q in qs:
+        a, b, c, d = V._slot_cols(q)
+        n1, e1, n0, e0 = x[..., a], x[..., b], x[..., c], x[..., d]
+        N1, E1, N0, E0 = n1.sum(1), e1.sum(1), n0.sum(1), e0.sum(1)
+        if (N1 == 0).any() or (N0 == 0).any():
+            raise S.InvariantViolation("C statistic needs both groups non-empty")
+        nmax = float(max(N0.max(), N1.max()))
+        if 2.0 * nmax ** 4 >= 2.0 ** 62:                  # |W_t| <= 2 * N_max^4
+            raise S.InvariantViolation("W may overflow int64")
+        W = ((e1 * N1[:, None] - E1[:, None] * n1) * (N0 * N0)[:, None]
+             - (e0 * N0[:, None] - E0[:, None] * n0) * (N1 * N1)[:, None])
+        zero = ~(W != 0).any(1)
+        Wf = W.astype(np.float64)
+        sw = block_len * (Wf * Wf).sum(1)
+        for h in range(1, min(block_len, t_len)):
+            sw = sw + 2.0 * (block_len - h) * (Wf[:, h:] * Wf[:, :-h]).sum(1)
+        if (sw < 0).any():
+            raise S.InvariantViolation("S_W is negative")
+        se = np.where(zero, 0.0, np.sqrt(np.maximum(sw, 0.0) / block_len)
+                      / ((N1.astype(np.float64) ** 2) * (N0.astype(np.float64) ** 2)))
+        dstar = E1 / N1 - E0 / N0
+        out[q] = (dstar.tolist(), se.tolist(), zero.tolist())
+    return out
+
+
+# ---------------------------------------------------------------------------
+# One outer replicate, paired procedures
+
+def run_replicate(sc, g, r, params, *, area, v=0, procedures=PROCEDURE_ORDER,
+                  b_inner=C.SIM_INNER_REPS, block_len=C.BLOCK_LENGTH, kappa=sim.KAPPA) -> dict:
+    ds = make_dataset(sc, g, r, params, area=area, v=v, kappa=kappa)
+    seed = boot_seed(area, v, sim.scenario_index(sc.sid), g, r)
+    res = {}
+    for p in procedures:
+        res[p] = V.evaluate_v69(ds.days, ds.testable_pre, procedure=p, seed=seed,
+                                replicates=b_inner, block_len=block_len,
+                                draw_fn=sim.fast_draw, c_boot_fn=c_boot_np)
+    return {"dataset": ds, "seed": seed, "procedures": res}
+
+
+def errors(sc: sim.Scenario, out: dict) -> dict:
+    """mdFWER components on `rejected` (before downgrades; conservative)."""
+    res = out["results"]
+    false_rej = dir_err = False
+    power = {}
+    for k, q in enumerate(C.QUESTIONS):
+        r, delta = res[q], sc.targets[k]
+        if not r["rejected"]:
+            power[q] = False
+            continue
+        if delta == 0:
+            false_rej = True
+            power[q] = False
+            continue
+        right = (r["d_hat"] > 0) == (delta > 0)
+        power[q] = right
+        dir_err = dir_err or not right
+    rej_eff = sum(1 for k, q in enumerate(C.QUESTIONS) if sc.targets[k] != 0 and res[q]["rejected"])
+    wrong = sum(1 for k, q in enumerate(C.QUESTIONS)
+                if sc.targets[k] != 0 and res[q]["rejected"] and not power[q])
+    return {"md_error": false_rej or dir_err, "false_rej": false_rej, "dir_error": dir_err,
+            "power": power, "rejected_effect": rej_eff, "wrong_effect": wrong}
+
+
+@dataclass
+class Cell:
+    s: int
+    g: int
+    procedure: str
+    reps: int = 0
+    md: int = 0
+    dir_err: int = 0
+    power: dict = field(default_factory=lambda: {q: 0 for q in C.QUESTIONS})
+    rejected_effect: int = 0      # DE_cond denominator
+    wrong_effect: int = 0         # DE_cond numerator
+    branch_n: int = 0
+    branch_md: int = 0
+    status: dict = field(default_factory=dict)
+
+    def upper(self, conf: Fraction = C.SIM_CONFIDENCE) -> float:
+        return S.clopper_pearson_upper(self.md, self.reps, conf)
+
+    def passes(self) -> bool:
+        return self.upper() <= float(C.SIM_TOLERANCE)
+
+
+def run_cell(s: int, g: int, params, rs: Sequence[int], *, area: int, v: int = 0,
+             procedures=PROCEDURE_ORDER, b_inner=C.SIM_INNER_REPS,
+             block_len=C.BLOCK_LENGTH, kappa=sim.KAPPA):
+    """Returns ({procedure: Cell}, used tuples, bootstrap seeds)."""
+    sc = sim.ALL_SCENARIOS[s]
+    cells = {p: Cell(s, g, p) for p in procedures}
+    used, seeds = [], []
+    for r in rs:
+        out = run_replicate(sc, g, r, params, area=area, v=v, procedures=procedures,
+                            b_inner=b_inner, block_len=block_len, kappa=kappa)
+        used.append((area, v, s, g, r))
+        seeds.append(out["seed"])
+        for p in procedures:
+            o, c = out["procedures"][p], cells[p]
+            e = errors(sc, o)
+            c.reps += 1
+            c.md += e["md_error"]
+            c.dir_err += e["dir_error"]
+            c.rejected_effect += e["rejected_effect"]
+            c.wrong_effect += e["wrong_effect"]
+            for q in C.QUESTIONS:
+                c.power[q] += e["power"][q]
+            c.status[o["status"]] = c.status.get(o["status"], 0) + 1
+            if o["branch"]:
+                c.branch_n += 1
+                c.branch_md += e["md_error"]
+    return cells, used, seeds
+
+
+def duplicate_count(values: Sequence) -> int:
+    return len(values) - len(set(values))
+
+
+# ---------------------------------------------------------------------------
+# §6.7 selection, stage-2 preflight, §7.5 report
+
+def select_stage1(cells: dict, k: Sequence[tuple]) -> str:
+    """cells[proc][(s, g)] -> Cell over all K cells; first passing in fixed order."""
+    want = set(map(tuple, k))
+    for p in PROCEDURE_ORDER:
+        got = cells.get(p, {})
+        if set(got) != want:
+            raise S.InvariantViolation("stage-1 cells do not cover exactly K")
+        if any(c.reps != STAGE1_REPS for c in got.values()):
+            raise S.InvariantViolation("stage-1 cells need 2000 replicates each")
+    for p in PROCEDURE_ORDER:
+        if all(c.passes() for c in cells[p].values()):
+            return p
+    return "DESCRIPTIVE"
+
+
+def selection_record(procedure: str, pkg_dir: str, k: Sequence[tuple], calib_sha: str,
+                     stage1_sha: str) -> dict:
+    rec = {"procedure": procedure, "stat_modules": list(V.STAT_MODULES),
+           "stat_modules_sha256": V.stat_modules_sha256(pkg_dir),
+           "k_sha256": k_sha256(k), "calibration_sha256": calib_sha,
+           "stage1_results_sha256": stage1_sha, "tuple_rule": TUPLE_RULE,
+           "prereg": C.PREREG_VERSION}
+    rec["record_sha256"] = hashlib.sha256(
+        json.dumps({x: rec[x] for x in sorted(rec)}, sort_keys=True).encode()).hexdigest()
+    return rec
+
+
+def stage2_preflight(rec: dict, pkg_dir: str, k: Sequence[tuple],
+                     previously_used: Sequence[tuple]) -> None:
+    body = {x: rec[x] for x in rec if x != "record_sha256"}
+    if hashlib.sha256(json.dumps({x: body[x] for x in sorted(body)}, sort_keys=True)
+                      .encode()).hexdigest() != rec.get("record_sha256"):
+        raise S.InvariantViolation("selection record checksum mismatch")
+    if rec["procedure"] not in PROCEDURE_ORDER:
+        raise S.InvariantViolation("no procedure was selected; stage 2 must not run")
+    if rec["stat_modules_sha256"] != V.stat_modules_sha256(pkg_dir):
+        raise S.InvariantViolation("statistical modules changed since stage 1")
+    if rec["k_sha256"] != k_sha256(k):
+        raise S.InvariantViolation("K changed since stage 1")
+    if any(t[0] == AREA_STAGE2 for t in previously_used):
+        raise S.InvariantViolation("area 3 tuples were used before stage 2")
+
+
+def report_bounds(cells: Sequence[Cell]) -> dict:
+    """Per-cell 95% and simultaneous (1 - 0.05/K) upper bounds, subset maxima."""
+    k = len(cells)
+    conf_sim = 1 - Fraction(5, 100) / k
+    rows = []
+    sub_max = {}
+    for c in cells:
+        ub, ubs = c.upper(), c.upper(conf_sim)
+        rows.append({"s": c.s, "g": c.g, "errors": c.md, "reps": c.reps,
+                     "estimate": c.md / c.reps, "ub95": ub, "ub_simultaneous": ubs,
+                     "branch_n": c.branch_n, "branch_errors": c.branch_md,
+                     "branch_ub95": (S.clopper_pearson_upper(c.branch_md, c.branch_n)
+                                     if c.branch_n else None)})
+        sub = true_null_subset(sim.SCENARIOS[c.s])
+        if sub:
+            key = ",".join(sorted(sub))
+            sub_max[key] = max(sub_max.get(key, 0.0), ub)
+    return {"K": k, "cells": rows, "subset_max_ub95": sub_max,
+            "branch_total": sum(c.branch_n for c in cells)}
+
+
+# ---------------------------------------------------------------------------
+# §7.2 calibration
+
+def question_sets(targets: tuple):
+    d1, d2, d3 = targets
+    e = [q for q, d in zip(C.QUESTIONS, targets) if d != 0]
+    nx = []
+    if d1 == 0:
+        nx.append("B1")
+    if d2 == 0 and d3 == 0:
+        nx += ["B2", "B3"]
+    nc = []
+    if d2 == 0 and d3 != 0:
+        nc.append("B2")
+    if d3 == 0 and d2 != 0:
+        nc.append("B3")
+    free = (["mu_b"] if d1 != 0 else []) + (["mu_s", "log_lam_s"] if (d2 or d3) else [])
+    return e, nx, nc, free
+
+
+def lam_max(rho: float, kappa: float = sim.KAPPA) -> float:
+    u = max(sim.STOCK_VOLS) / math.sqrt(252.0)
+    comp = max(u * math.sqrt(1 - kappa) * math.sqrt(rho), u * math.sqrt(1 - kappa) * math.sqrt(1 - rho))
+    return 0.999 * (1 / math.sqrt(2.0)) / comp
+
+
+A_GRID = tuple(10 ** (-4 + k * (math.log10(0.3) + 4) / 11) for k in range(12))
+
+
+def grids(targets: tuple, rho: float) -> dict:
+    lo, hi = math.log(1 / 3), math.log(lam_max(rho))
+    sign = 1.0 if targets[0] >= 0 else -1.0
+    return {"mu_b": (0.0,) + tuple(sign * a for a in A_GRID),
+            "mu_s": (0.0,) + A_GRID + tuple(-a for a in A_GRID),
+            "log_lam_s": tuple(lo + k * (hi - lo) / 12 for k in range(13))}
+
+
+def _chunk(g, v, c, size):
+    rng = data_rng(AREA_CALIB, v, 0, g, c)
+    t_len, rho, d = sim.COMBOS[g]
+    n_lv = t_len + C.HOLD_DAYS - 1
+    buy = sim.level_paths(rng, size, n_lv, d)
+    sell = sim.level_paths(rng, size, n_lv, d)
+    return rng, buy, sell, t_len, rho, n_lv
+
+
+def chunk_count(g: int, v: int, target: int, size: int = 100, max_chunks: int = 10_000) -> int:
+    """Smallest number of chunks whose min(buy, sell) signal windows >= target."""
+    nb = ns = 0
+    for c in range(max_chunks):
+        _rng, buy, sell, t_len, _rho, _n = _chunk(g, v, c, size)
+        nb += int(sim.signal_mask(buy, t_len).sum())
+        ns += int(sim.signal_mask(sell, t_len).sum())
+        if min(nb, ns) >= target:
+            return c + 1
+    raise RuntimeError("target windows not reached")
+
+
+def pilot_d(g, v, n_chunks, params, size=100, kappa=sim.KAPPA):
+    acc = {k: [0, 0, 0, 0] for k in C.QUESTIONS}
+    for c in range(n_chunks):
+        rng, buy, sell, t_len, rho, n_lv = _chunk(g, v, c, size)
+        shocks = sim.draw_shocks(rng, size, sim.PRE + n_lv)
+        sm = sim.build_samples(sim.prices(shocks, buy, sell, rho, params, kappa), buy, sell, t_len)
+        out, under, b3, vol_ok = sim.events(sm)
+        b, s_ = sm.direction == 0, sm.direction == 1
+        hi, zero = sm.level >= 2, sm.level == 0
+        for key, base, ev in (("B1", b, out), ("B2", s_, under), ("B3", s_ & vol_ok, b3)):
+            a = acc[key]
+            a[0] += int(ev[base & hi].sum()); a[1] += int((base & hi).sum())
+            a[2] += int(ev[base & zero].sum()); a[3] += int((base & zero).sum())
+    return {k: acc[k][0] / acc[k][1] - acc[k][2] / acc[k][3] for k in C.QUESTIONS}
+
+
+def _set(p: sim.EffectParams, name: str, x: float) -> sim.EffectParams:
+    if name == "mu_b":
+        return sim.EffectParams(x, p.mu_s, p.lam_s)
+    if name == "mu_s":
+        return sim.EffectParams(p.mu_b, x, p.lam_s)
+    return sim.EffectParams(p.mu_b, p.mu_s, math.exp(x))
+
+
+def _getp(p, name):
+    return {"mu_b": p.mu_b, "mu_s": p.mu_s, "log_lam_s": math.log(p.lam_s)}[name]
+
+
+@dataclass
+class Calib:
+    sid: str
+    g: int
+    params: sim.EffectParams
+    residual_max: float
+    exact_null_d: dict
+    classification: str           # FEASIBLE | GRID_INFEASIBLE | MOMENT_VIOLATION
+    newton_iters: int
+    restarted: bool
+    chunks: tuple
+
+
+def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
+              grid_windows: int = 200_000, size: int = 100, kappa: float = sim.KAPPA,
+              max_iter: int = 12) -> Calib:
+    sc = sim.ALL_SCENARIOS[sim.scenario_index(sid)]
+    e, nx, nc, free = question_sets(sc.targets)
+    tgt = dict(zip(C.QUESTIONS, sc.targets))
+    rows = e + nc
+    rho = sim.COMBOS[g][1]
+    nn = chunk_count(g, 0, newton_windows, size)
+
+    def resid(p, v, n):
+        dd = pilot_d(g, v, n, p, size, kappa)
+        return np.array([dd[q] - tgt[q] for q in rows]), dd
+
+    def newton(p0):
+        p = p0
+        r, dd = resid(p, 0, nn)
+        it = 0
+        while free and np.max(np.abs(r)) > sim.CALIB_TOLERANCE and it < max_iter:
+            it += 1
+            jac = np.zeros((len(rows), len(free)))
+            for j, name in enumerate(free):
+                h = 0.05 if name == "log_lam_s" else 1e-3
+                r2, _ = resid(_set(p, name, _getp(p, name) + h), 0, nn)
+                jac[:, j] = (r2 - r) / h
+            step, *_ = np.linalg.lstsq(jac, -r, rcond=None)
+            for k in range(6):
+                damp = 0.5 ** k
+                cand = p
+                for j, name in enumerate(free):
+                    cand = _set(cand, name, _getp(p, name) + damp * float(step[j]))
+                rn, dn = resid(cand, 0, nn)
+                if np.max(np.abs(rn)) < np.max(np.abs(r)):
+                    p, r, dd = cand, rn, dn
+                    break
+            else:
+                break
+        return p, r, dd, it
+
+    if not rows:                                   # S0 / R: nothing to calibrate
+        dd = pilot_d(g, 0, nn, sim.NULL_PARAMS, size, kappa)
+        return Calib(sid, g, sim.NULL_PARAMS, 0.0, {q: dd[q] for q in nx}, "FEASIBLE", 0, False,
+                     (nn, 0))
+    p, r, dd, it = newton(sim.NULL_PARAMS)
+    restarted, ng = False, 0
+    if np.max(np.abs(r)) > sim.CALIB_TOLERANCE:
+        ng = chunk_count(g, 1, grid_windows, size)
+        gr = grids(sc.targets, rho)
+        best, best_v = None, math.inf
+        import itertools
+        for combo in itertools.product(*(gr[n] for n in free)):
+            cand = sim.NULL_PARAMS
+            for name, x in zip(free, combo):
+                cand = _set(cand, name, x)
+            rv, _ = resid(cand, 1, ng)
+            m = float(np.max(np.abs(rv)))
+            if m < best_v:
+                best, best_v = cand, m
+        p, r, dd, it2 = newton(best)
+        it += it2
+        restarted = True
+    ok = float(np.max(np.abs(r))) <= sim.CALIB_TOLERANCE
+    if not ok:
+        cls = "GRID_INFEASIBLE"
+    elif not sim.moment_ok(p, rho, kappa):
+        cls = "MOMENT_VIOLATION"
+    else:
+        cls = "FEASIBLE"
+    return Calib(sid, g, p, float(np.max(np.abs(r))), {q: dd[q] for q in nx}, cls, it,
+                 restarted, (nn, ng))

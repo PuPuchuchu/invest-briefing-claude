@@ -35,7 +35,7 @@ def test_circular_blocks_shape_and_wrap():
 
 
 def test_preregistered_constants_pinned():
-    assert C.PREREG_VERSION == "v6.8"
+    assert C.PREREG_VERSION == "v6.9"
     assert C.QUESTIONS == ("B1", "B2", "B3") and C.FAMILY_SIZE == 3
     assert C.ALPHA == Fraction(1, 20)
     assert C.SIGNAL_KINDS == ("START", "RECOVERY", "POST_GAP", "CHANGE")
