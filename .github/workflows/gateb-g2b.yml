@@ -105,6 +105,7 @@ jobs:
               --n-jobs "$N_JOBS" --out-dir out --confirm "$CONFIRM"
           fi
       - uses: actions/upload-artifact@v4
+        if: always()              # also upload explicit failure records (SAMPLE_INTEGRITY)
         with:
           name: part-${{ matrix.job }}
           path: out/
@@ -138,7 +139,7 @@ jobs:
               --runtime-out result/calibration_runtime.json
           else
             python scripts/run_gateb_g2b.py s1-merge --cal "$CAL_FILE" --in-dir in \
-              --out result/stage1_merged.json
+              --out result/stage1_merged.json --diagnostics-out diag/stage1_merge_diagnostics.json
             python scripts/run_gateb_g2b.py select --cal "$CAL_FILE" --merged result/stage1_merged.json \
               --out result/selection.json --report-out result/stage1_report.json
           fi
@@ -150,6 +151,12 @@ jobs:
         with:
           name: g2b-${{ inputs.stage }}-result
           path: result/
+      - uses: actions/upload-artifact@v4
+        if: failure()             # findings of a failed merge (never a merged result)
+        with:
+          name: g2b-${{ inputs.stage }}-merge-diagnostics
+          path: diag/
+          if-no-files-found: ignore
 
   repro:
     needs: plan

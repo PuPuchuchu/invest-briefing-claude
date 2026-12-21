@@ -73,6 +73,60 @@ def boot_seed(area, v, s, g, r) -> int:
     return int(seed_sequence(area, v, s, g, r, U_BOOT).generate_state(1, np.uint64)[0])
 
 
+# ---------------------------------------------------------------------------
+# Sample-level numerical integrity (implementation spec gateb-numeric-integrity-v1, not
+# part of the v6.9 pre-registration). Simulated prices must be finite and positive on
+# every index that is defined (opens at index 0 are NaN by construction and are not
+# checked); sample outcomes (excess, mdd, sigma) must be finite. Comparisons with NaN
+# are false in numpy, so without this check an invalid sample would count silently as
+# a non-event or a volatility exclusion. Values are never repaired.
+
+INTEGRITY_TYPES = ("price_nonfinite", "price_nonpositive", "excess_nonfinite",
+                   "mdd_nonfinite", "sigma_nonfinite")
+
+
+class SampleIntegrityError(S.InvariantViolation):
+    """A simulated data set contains invalid prices or sample outcomes."""
+
+    def __init__(self, counts: dict, first: dict, where: dict):
+        super().__init__("simulated sample integrity violated")
+        self.counts, self.first, self.where = counts, first, where
+
+
+def _first(mask: np.ndarray):
+    idx = np.argwhere(mask)
+    return [int(x) for x in idx[0]] if len(idx) else None
+
+
+def integrity_counts(mkt: "sim.Market", sm: "sim.Samples") -> tuple:
+    """(counts by INTEGRITY_TYPES, first offending location or None). Read-only."""
+    arrays = (("closes", mkt.closes), ("opens", mkt.opens[..., 1:]),
+              ("spy_close", mkt.spy_close), ("spy_open", mkt.spy_open[..., 1:]))
+    counts = {t: 0 for t in INTEGRITY_TYPES}
+    first = None
+    for name, a in arrays:
+        bad_nf = ~np.isfinite(a)
+        bad_np = np.isfinite(a) & (a <= 0)
+        counts["price_nonfinite"] += int(bad_nf.sum())
+        counts["price_nonpositive"] += int(bad_np.sum())
+        for t, m in (("price_nonfinite", bad_nf), ("price_nonpositive", bad_np)):
+            if first is None and m.any():
+                loc = _first(m)
+                if name in ("opens", "spy_open"):
+                    loc[-1] += 1                      # report the original time index
+                first = {"type": t, "array": name, "index": loc}
+    for t, a in (("excess_nonfinite", sm.excess), ("mdd_nonfinite", sm.mdd),
+                 ("sigma_nonfinite", sm.sigma)):
+        bad = ~np.isfinite(a)
+        counts[t] += int(bad.sum())
+        if first is None and bad.any():
+            i = int(np.argmax(bad))
+            first = {"type": t, "sample": i, "dataset": int(sm.dataset[i]),
+                     "stock": int(sm.stock[i]), "session": int(sm.session[i]),
+                     "direction": int(sm.direction[i])}
+    return counts, first
+
+
 def check_r_range(area: int, r: int) -> None:
     if area == AREA_STAGE1 and not (STAGE1_R[0] <= r < STAGE1_R[1]):
         raise ValueError("area 2 (stage 1) uses r in [1000, 3000)")
@@ -127,7 +181,11 @@ def make_dataset(sc: sim.Scenario, g: int, r: int, params: sim.EffectParams, *, 
     buy = sim.level_paths(rng, 1, n_lv, d)
     sell = sim.level_paths(rng, 1, n_lv, d)
     shocks = sim.draw_shocks(rng, 1, sim.PRE + n_lv)
-    sm = sim.build_samples(sim.prices(shocks, buy, sell, rho, params, kappa), buy, sell, t_len)
+    mkt = sim.prices(shocks, buy, sell, rho, params, kappa)
+    sm = sim.build_samples(mkt, buy, sell, t_len)
+    counts, first = integrity_counts(mkt, sm)
+    if any(counts.values()):              # never aggregate invalid samples (stage 1, G2a, repro)
+        raise SampleIntegrityError(counts, first, {"area": area, "v": v, "s": s, "g": g, "r": r})
     excl_b1 = excl_sell = excl_b3 = None
     if sc.real_exclusion:
         dirn = 0 if sc.real_exclusion == "R1" else 1
@@ -439,12 +497,26 @@ def chunk_count(g: int, v: int, target: int, size: int = 100, max_chunks: int = 
     raise RuntimeError("target windows not reached")
 
 
-def pilot_d(g, v, n_chunks, params, size=100, kappa=sim.KAPPA):
+def pilot_d(g, v, n_chunks, params, size=100, kappa=sim.KAPPA, integrity: dict | None = None):
+    """Pilot differences d_k. If any chunk contains an invalid price or sample outcome
+    (integrity_counts), every d_k is returned as NaN (an explicit non-finite evaluation,
+    handled by N1-N5) and the counts and first location are added to `integrity`."""
     acc = {k: [0, 0, 0, 0] for k in C.QUESTIONS}
+    invalid = False
     for c in range(n_chunks):
         rng, buy, sell, t_len, rho, n_lv = _chunk(g, v, c, size)
         shocks = sim.draw_shocks(rng, size, sim.PRE + n_lv)
-        sm = sim.build_samples(sim.prices(shocks, buy, sell, rho, params, kappa), buy, sell, t_len)
+        mkt = sim.prices(shocks, buy, sell, rho, params, kappa)
+        sm = sim.build_samples(mkt, buy, sell, t_len)
+        counts, first = integrity_counts(mkt, sm)
+        if any(counts.values()):
+            invalid = True
+            if integrity is not None:
+                for t in INTEGRITY_TYPES:
+                    integrity[t] = integrity.get(t, 0) + counts[t]
+                if integrity.get("first") is None:
+                    integrity["first"] = dict(first, chunk=c, v=v)
+            continue
         out, under, b3, vol_ok = sim.events(sm)
         b, s_ = sm.direction == 0, sm.direction == 1
         hi, zero = sm.level >= 2, sm.level == 0
@@ -452,6 +524,8 @@ def pilot_d(g, v, n_chunks, params, size=100, kappa=sim.KAPPA):
             a = acc[key]
             a[0] += int(ev[base & hi].sum()); a[1] += int((base & hi).sum())
             a[2] += int(ev[base & zero].sum()); a[3] += int((base & zero).sum())
+    if invalid:
+        return {k: float("nan") for k in C.QUESTIONS}
     return {k: acc[k][0] / acc[k][1] - acc[k][2] / acc[k][3] for k in C.QUESTIONS}
 
 
@@ -504,6 +578,7 @@ class Calib:
     restarted: bool
     chunks: tuple
     numerical: dict = field(default_factory=dict)   # counts of numerical events by phase
+    integrity: dict = field(default_factory=dict)   # invalid pilot evaluations / samples
 
 
 def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
@@ -524,9 +599,23 @@ def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
     rho = sim.COMBOS[g][1]
     nn = chunk_count(g, 0, newton_windows, size)
 
-    def resid(p, v, n):
+    integ = {"invalid_evaluations": {"null": 0, "newton": 0, "grid": 0, "restart": 0},
+             "invalid_samples": {t: 0 for t in INTEGRITY_TYPES}, "first": None}
+
+    def pilot(p, v, n, phase):
         tm["pilot_calls"] += 1
-        dd = pilot_d(g, v, n, p, size, kappa)
+        found: dict = {}
+        dd = pilot_d(g, v, n, p, size, kappa, integrity=found)
+        if any(found.get(t, 0) for t in INTEGRITY_TYPES):
+            integ["invalid_evaluations"][phase] += 1
+            for t in INTEGRITY_TYPES:
+                integ["invalid_samples"][t] += found.get(t, 0)
+            if integ["first"] is None:
+                integ["first"] = dict(found["first"], phase=phase)
+        return dd
+
+    def resid(p, v, n, phase):
+        dd = pilot(p, v, n, phase)
         return np.array([dd[q] - tgt[q] for q in rows]), dd
 
     num = {f"{ph}_{ev}": 0 for ph in ("newton", "restart") for ev in NEWTON_EVENTS}
@@ -539,7 +628,7 @@ def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
         non-finite candidate terminates Newton deterministically at the current
         point and is counted in `num` under the phase."""
         p = p0
-        r, dd = resid(p, 0, nn)
+        r, dd = resid(p, 0, nn, phase)
         it = 0
         while free and not (np.max(np.abs(r)) <= sim.CALIB_TOLERANCE) and it < max_iter:
             if not np.all(np.isfinite(r)):
@@ -549,7 +638,7 @@ def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
             jac = np.zeros((len(rows), len(free)))
             for j, name in enumerate(free):
                 h = 0.05 if name == "log_lam_s" else 1e-3
-                r2, _ = resid(_set(p, name, _getp(p, name) + h), 0, nn)
+                r2, _ = resid(_set(p, name, _getp(p, name) + h), 0, nn, phase)
                 jac[:, j] = (r2 - r) / h
             if not np.all(np.isfinite(jac)):
                 num[f"{phase}_jacobian_nonfinite"] += 1
@@ -568,7 +657,7 @@ def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
                 cand = p
                 for j, name in enumerate(free):
                     cand = _set(cand, name, _getp(p, name) + damp * float(step[j]))
-                rn, dn = resid(cand, 0, nn)
+                rn, dn = resid(cand, 0, nn, phase)
                 if not np.all(np.isfinite(rn)):
                     saw_nonfinite = True
                     continue
@@ -585,10 +674,10 @@ def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
         return all(math.isfinite(float(d[q])) for q in nx)
 
     if not rows:                                   # S0 / R: nothing to calibrate
-        dd = pilot_d(g, 0, nn, sim.NULL_PARAMS, size, kappa)
+        dd = pilot(sim.NULL_PARAMS, 0, nn, "null")
         cls = "FEASIBLE" if finite_map(dd) else NUMERICAL_FAILURE
         return Calib(sid, g, sim.NULL_PARAMS, 0.0, {q: dd[q] for q in nx}, cls, 0, False,
-                     (nn, 0), dict(num))
+                     (nn, 0), dict(num), integ)
     t0 = time.perf_counter()
     p, r, dd, it = newton(sim.NULL_PARAMS, "newton")
     tm["newton_s"] = time.perf_counter() - t0
@@ -603,7 +692,7 @@ def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
             cand = sim.NULL_PARAMS
             for name, x in zip(free, combo):
                 cand = _set(cand, name, x)
-            rv, _ = resid(cand, 1, ng)
+            rv, _ = resid(cand, 1, ng, "grid")
             tm["grid_points"] += 1
             m = float(np.max(np.abs(rv)))
             if not math.isfinite(m):          # N3: never selectable, always counted
@@ -615,7 +704,7 @@ def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
         tm["grid_s"] = time.perf_counter() - t0
         if best is None:                      # N4: no finite grid point -> numerical failure
             return Calib(sid, g, p, float(np.max(np.abs(r))), {q: dd[q] for q in nx},
-                         NUMERICAL_FAILURE, it, False, (nn, ng), dict(num))
+                         NUMERICAL_FAILURE, it, False, (nn, ng), dict(num), integ)
         t0 = time.perf_counter()
         p, r, dd, it2 = newton(best, "restart")
         tm["restart_s"] = time.perf_counter() - t0
@@ -633,4 +722,4 @@ def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
     else:
         cls = "GRID_INFEASIBLE"
     return Calib(sid, g, p, res_max, {q: dd[q] for q in nx}, cls, it, restarted, (nn, ng),
-                 dict(num))
+                 dict(num), integ)

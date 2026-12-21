@@ -114,17 +114,55 @@ def cmd_s1_run(a):
     if a.confirm != CONFIRM:
         raise SystemExit("stage 1 (area 2) runs only with --confirm STAGE1 (owner-approved run)")
     cal = _load(a.cal)
-    for s, g, r0, r1 in _s1_jobs(a, cal)[1][a.job]:
-        rec = g2b.run_shard(cal, s, g, r0, r1)
-        _write(pathlib.Path(a.out_dir) / f"shard_s{s:02d}_g{g:02d}_r{r0}.json", rec)
+    n, jobs = _s1_jobs(a, cal)
+    assigned = [list(t) for t in jobs[a.job]]
+    out = pathlib.Path(a.out_dir)
+    stat, orch = _shas()
+    man = {"kind": g2b.JOB_MANIFEST_KIND, "schema": g2b.SCHEMA, "numeric_spec": g2b.NUMERIC_SPEC,
+           "job": a.job, "n_jobs": n, "shard_size": a.shard_size,
+           "calibration_sha256": cal["calibration_sha256"], "assigned": assigned,
+           "completed": [], "failed": None, "not_run": [], "status": "running",
+           "stat_modules_sha256": stat, "orchestrator_sha256": orch,
+           "env": g2b._env(), "provenance": g2b._provenance()}
+
+    def finish(status, done_upto):
+        man["status"] = status
+        man["not_run"] = assigned[done_upto:]
+        _write(out / f"manifest_job{a.job:03d}.json", man)   # always written before exit
+
+    for i, (s, g, r0, r1) in enumerate(assigned):
+        try:
+            rec = g2b.run_shard(cal, s, g, r0, r1)
+        except BaseException as e:                            # record the state, then re-raise
+            man["error"] = type(e).__name__
+            finish("error", i)
+            raise
+        _write(out / f"shard_s{s:02d}_g{g:02d}_r{r0}.json", rec)
+        if rec["kind"] == g2b.SHARD_FAILURE_KIND:
+            # explicit failure record is kept for the merge (SAMPLE_INTEGRITY); stop here
+            man["failed"] = {"shard": [s, g, r0, r1], "r": rec["where"].get("r"),
+                             "counts": rec["counts"], "first": rec["first"]}
+            finish("failed", i + 1)
+            print(f"SAMPLE_INTEGRITY s={s} g={g} r={rec['where'].get('r')} "
+                  f"counts={rec['counts']}", file=sys.stderr)
+            raise SystemExit(5)
+        man["completed"].append([s, g, r0, r1])
+    finish("completed", len(assigned))
     print(f"JOB {a.job} max_rss_kb={_rss()}")
 
 
 def cmd_s1_merge(a):
     stat, orch = _shas()
     cal = _load(a.cal)
-    merged = g2b.merge_stage1(_load_dir(a.in_dir, "shard_"), cal, expected_stat_sha=stat,
-                              expected_orch_sha=orch)
+    try:
+        merged = g2b.merge_stage1(_load_dir(a.in_dir, "shard_"), cal, expected_stat_sha=stat,
+                                  expected_orch_sha=orch,
+                                  manifests=_load_dir(a.in_dir, "manifest_"))
+    except g2b.MergeError as e:
+        if a.diagnostics_out and e.diagnostics is not None:
+            # findings only; never a merged result or a selection
+            _write(a.diagnostics_out, {"code": e.code, "detail": str(e), **e.diagnostics})
+        raise
     _write(a.out, merged)
     print(f"STAGE1 merged cells={merged['K_size']} shards={merged['shards']} "
           f"sha={merged['merged_sha256']}")
@@ -169,7 +207,7 @@ def main(argv=None) -> int:
             p.add_argument("--confirm", default="")
     p = sub.add_parser("s1-merge")
     p.add_argument("--cal", required=True); p.add_argument("--in-dir", required=True)
-    p.add_argument("--out", required=True)
+    p.add_argument("--out", required=True); p.add_argument("--diagnostics-out", default=None)
     p = sub.add_parser("select")
     p.add_argument("--cal", required=True); p.add_argument("--merged", required=True)
     p.add_argument("--out", required=True); p.add_argument("--report-out", required=True)

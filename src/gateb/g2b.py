@@ -55,6 +55,27 @@ ENV_KEYS = ("numpy", "python", "bitgenerator", "tuple_rule", "runner_image_os",
 # runners and does not define numpy's generator; requiring it would block stage 1
 # without a statistical reason.
 GENERATOR_ENV_KEYS = ("numpy", "python", "bitgenerator", "tuple_rule")
+# Versioned implementation specification for sample-level numerical integrity. Not part
+# of the v6.9 pre-registration (see 2026-12-21 spec document); recorded in every artifact.
+NUMERIC_SPEC = "gateb-numeric-integrity-v1"
+SHARD_FAILURE_KIND = "gateb_v69_stage1_shard_integrity_failure"
+JOB_MANIFEST_KIND = "gateb_v69_stage1_job_manifest"
+PRICE_ARRAYS = {"closes": 3, "opens": 3, "spy_close": 2, "spy_open": 2}   # index rank
+PRICE_TYPES = ("price_nonfinite", "price_nonpositive")
+SAMPLE_FIELDS = ("sample", "dataset", "stock", "session", "direction")
+# Cross-stage provenance policy (R3.1): calibration and stage 1 are separate runs on
+# different commits by design (the calibration file is committed between them), so
+# git_sha / run_id may differ and are only reported. Code identity across stages is
+# enforced by the stat-module and orchestrator shas and, from R3.1, by the CLI and
+# workflow file shas. Selection additionally requires complete (non-null) Actions
+# provenance for both stages; missing provenance is never treated as verified.
+CROSS_STAGE_EQUAL = ("cli_sha256", "workflow_file_sha256")
+SELECTION_REQUIRED = ("git_sha", "run_id", "cli_sha256", "workflow_file_sha256")
+PROVENANCE_KEYS = ("git_sha", "workflow_ref", "workflow_sha", "run_id", "run_attempt",
+                   "cli_sha256", "workflow_file_sha256")
+PROVENANCE_STAGE_KEYS = ("git_sha", "workflow_ref", "workflow_sha", "run_id", "cli_sha256",
+                         "workflow_file_sha256")      # must agree within one stage run
+INTEGRITY_PHASES = ("null", "newton", "grid", "restart")
 CAL_N_JOBS = 228          # recommended: one calibration task per matrix job
 STAGE1_N_JOBS = 114       # recommended: two K cells per matrix job
 N_CANDIDATE_S = len(sim.SCENARIOS)            # 19 (s 0-18)
@@ -68,9 +89,10 @@ NOT_VERIFIED = "NOT_VERIFIED"                 # §6.4: n_br = 0
 class MergeError(Exception):
     """A merge input is incomplete, duplicated, malformed or of foreign provenance."""
 
-    def __init__(self, code: str, detail: str = ""):
+    def __init__(self, code: str, detail: str = "", diagnostics: dict | None = None):
         super().__init__(f"{code}: {detail}" if detail else code)
         self.code = code
+        self.diagnostics = diagnostics      # structured findings (never a merged result)
 
 
 # ---------------------------------------------------------------------------
@@ -102,9 +124,9 @@ def combo_dict(g: int) -> dict:
     return {"T": t, "rho": rho, "D": d}
 
 
-def _need(cond: bool, code: str, detail: str = "") -> None:
+def _need(cond: bool, code: str, detail: str = "", diagnostics: dict | None = None) -> None:
     if not cond:
-        raise MergeError(code, detail)
+        raise MergeError(code, detail, diagnostics)
 
 
 def _is_int(x) -> bool:
@@ -171,12 +193,82 @@ def run_calibration_task(s: int, g: int, *, newton_windows: int = sim.CALIB_MIN_
            "newton_iters": int(cal.newton_iters), "restarted": bool(cal.restarted),
            "chunks": [int(x) for x in cal.chunks],
            "numerical": {k: int(cal.numerical.get(k, 0)) for k in NUMERICAL_KEYS},
+           "sample_integrity": _integrity_record(cal.integrity),
+           "numeric_spec": NUMERIC_SPEC, "provenance": _provenance(),
            "kappa": sim.KAPPA, "env": _env(),
            "newton_windows": newton_windows, "grid_windows": grid_windows,
            "stat_modules_sha256": V.stat_modules_sha256(pkg_dir()),
            "orchestrator_sha256": orchestrator_sha256(pkg_dir())}
     runtime = {"s": s, "g": g, "sid": sc.sid, **tm}
     return rec, runtime
+
+
+def _integrity_record(integ: dict) -> dict:
+    ev = integ.get("invalid_evaluations", {}) if integ else {}
+    sm = integ.get("invalid_samples", {}) if integ else {}
+    return {"invalid_evaluations": {ph: int(ev.get(ph, 0)) for ph in INTEGRITY_PHASES},
+            "invalid_samples": {t: int(sm.get(t, 0)) for t in M.INTEGRITY_TYPES},
+            "first": (integ or {}).get("first")}
+
+
+def _is_nat(x) -> bool:
+    return _is_int(x) and x >= 0
+
+
+def _check_first(first, counts: dict, g: int, *, context: str) -> None:
+    """Shape and ranges of a first-offending-location object (integrity_counts output,
+    plus chunk / v / phase in calibration). context: "stage1" or "calibration"."""
+    _need(isinstance(first, dict) and first.get("type") in M.INTEGRITY_TYPES,
+          "MALFORMED", "first: type")
+    t = first["type"]
+    _need(counts.get(t, 0) >= 1, "MALFORMED", "first: type has no count")
+    t_len, _rho, _d = sim.COMBOS[g]
+    n_time = sim.PRE + t_len + C.HOLD_DAYS - 1
+    extra = {"chunk", "v", "phase"} if context == "calibration" else set()
+    if t in PRICE_TYPES:
+        _need(set(first) == {"type", "array", "index"} | extra, "MALFORMED", "first: price keys")
+        arr, idx = first["array"], first["index"]
+        _need(arr in PRICE_ARRAYS and isinstance(idx, list) and len(idx) == PRICE_ARRAYS[arr]
+              and all(_is_nat(x) for x in idx), "MALFORMED", "first: price index")
+        _need(idx[-1] < n_time and (idx[-1] >= 1 if arr in ("opens", "spy_open") else True)
+              and (idx[1] < sim.N_STOCKS if PRICE_ARRAYS[arr] == 3 else True),
+              "MALFORMED", "first: price index range")
+        if context == "stage1":
+            _need(idx[0] == 0, "MALFORMED", "first: stage-1 data set index")
+    else:
+        _need(set(first) == {"type", *SAMPLE_FIELDS} | extra, "MALFORMED", "first: sample keys")
+        _need(all(_is_nat(first[k]) for k in SAMPLE_FIELDS) and first["stock"] < sim.N_STOCKS
+              and first["direction"] in (0, 1) and first["session"] < t_len - 1,
+              "MALFORMED", "first: sample location")
+        if context == "stage1":
+            _need(first["dataset"] == 0, "MALFORMED", "first: stage-1 data set index")
+
+
+def _check_integrity(rec: dict, nm: dict) -> None:
+    si = rec.get("sample_integrity")
+    _need(isinstance(si, dict) and set(si) == {"invalid_evaluations", "invalid_samples", "first"},
+          "MALFORMED", "sample_integrity")
+    ev, sm = si["invalid_evaluations"], si["invalid_samples"]
+    _need(isinstance(ev, dict) and set(ev) == set(INTEGRITY_PHASES)
+          and all(_is_int(ev[k]) and ev[k] >= 0 for k in ev), "MALFORMED", "invalid_evaluations")
+    _need(isinstance(sm, dict) and set(sm) == set(M.INTEGRITY_TYPES)
+          and all(_is_int(sm[k]) and sm[k] >= 0 for k in sm), "MALFORMED", "invalid_samples")
+    any_eval, any_sample = sum(ev.values()) > 0, sum(sm.values()) > 0
+    _need(any_eval == any_sample and (si["first"] is None) == (not any_eval),
+          "MALFORMED", "sample_integrity counts")
+    if any_eval:
+        f = si["first"]
+        _check_first(f, sm, rec["g"], context="calibration")
+        ph, v, ch = f["phase"], f["v"], f["chunk"]
+        _need(ph in INTEGRITY_PHASES and ev[ph] >= 1, "MALFORMED", "first: phase without invalid evaluation")
+        _need(v == (1 if ph == "grid" else 0), "MALFORMED", "first: phase / sample variant")
+        _need(_is_nat(ch) and ch < rec["chunks"][v], "MALFORMED", "first: chunk")
+        _need(f["dataset"] < 100 if f["type"] not in PRICE_TYPES else f["index"][0] < 100,
+              "MALFORMED", "first: pilot data set index")
+    # an invalid grid evaluation is a non-finite grid objective (N3)
+    _need(ev["grid"] <= nm["grid_nonfinite"], "CLASS_INCONSISTENT", "invalid grid evaluations")
+    if rec.get("classification") != M.NUMERICAL_FAILURE:
+        _need(ev["null"] == 0, "CLASS_INCONSISTENT", "settled null cell with invalid samples")
 
 
 def _check_cal_structure(rec: dict, sc, g: int, nm: dict) -> None:
@@ -228,7 +320,7 @@ def merge_calibration(records: Iterable[dict], *, expected_stat_sha: str,
     (CLASS_INCONSISTENT), and any NUMERICAL_FAILURE cell (the stage stops; a cell is
     never silently excluded from K).
     """
-    seen, envs, numerical_fail = {}, set(), []
+    seen, envs, numerical_fail, pvs = {}, set(), [], set()
     for rec in records:
         _need(isinstance(rec, dict), "MALFORMED", "record is not an object")
         _need(rec.get("kind") == CAL_KIND and rec.get("schema") == SCHEMA, "MALFORMED", "kind/schema")
@@ -252,6 +344,10 @@ def merge_calibration(records: Iterable[dict], *, expected_stat_sha: str,
         _need(isinstance(nm, dict) and set(nm) == set(NUMERICAL_KEYS)
               and all(_is_int(nm[k]) and nm[k] >= 0 for k in nm), "MALFORMED", "numerical")
         _check_cal_structure(rec, sc, g, nm)
+        _need(rec.get("numeric_spec") == NUMERIC_SPEC, "PROVENANCE", "numeric_spec")
+        _check_integrity(rec, nm)
+        _check_provenance(rec.get("provenance"))
+        pvs.add(canonical(rec["provenance"]))
         key = (s, g)
         _need(key not in seen, "DUPLICATE", f"{s},{g}")
         seen[key] = rec
@@ -284,6 +380,7 @@ def merge_calibration(records: Iterable[dict], *, expected_stat_sha: str,
     missing = [c for c in candidate_cells() if c not in seen]
     _need(not missing, "MISSING_CELL", f"{len(missing)} cells, first {missing[:3]}")
     _need(len(envs) == 1, "ENV_MISMATCH", f"{len(envs)} environments")
+    stage_pv = _stage_provenance(pvs)
     _need(not numerical_fail, "NUMERICAL_FAILURE",
           f"{len(numerical_fail)} cells, first {sorted(numerical_fail)[:3]}; calibration stops")
     excluded = sorted([list(c) for c, r in seen.items() if r["classification"] in EXCLUDING])
@@ -293,10 +390,16 @@ def merge_calibration(records: Iterable[dict], *, expected_stat_sha: str,
         "kind": CAL_MERGED_KIND, "schema": SCHEMA, "prereg": C.PREREG_VERSION,
         "stat_modules_sha256": expected_stat_sha, "orchestrator_sha256": expected_orch_sha,
         "newton_windows": newton_windows, "grid_windows": grid_windows, "kappa": sim.KAPPA,
-        "env": json.loads(envs.pop()),
+        "env": json.loads(envs.pop()), "numeric_spec": NUMERIC_SPEC, "provenance": stage_pv,
+        "integrity_totals": {
+            "invalid_evaluations": {ph: sum(seen[c]["sample_integrity"]["invalid_evaluations"][ph]
+                                            for c in candidate_cells()) for ph in INTEGRITY_PHASES},
+            "invalid_samples": {t: sum(seen[c]["sample_integrity"]["invalid_samples"][t]
+                                       for c in candidate_cells()) for t in M.INTEGRITY_TYPES}},
         "cells": [{x: seen[c][x] for x in ("s", "sid", "g", "combo", "targets", "params",
                                           "classification", "residual_max", "exact_null_d",
-                                          "newton_iters", "restarted", "chunks", "numerical")}
+                                          "newton_iters", "restarted", "chunks", "numerical",
+                                          "sample_integrity")}
                   for c in candidate_cells()],
         "excluded": [{"s": s, "g": g, "classification": seen[(s, g)]["classification"]}
                      for s, g in excluded],
@@ -375,6 +478,37 @@ def _env() -> dict:
             "runner_image_version": os.environ.get("ImageVersion")}
 
 
+def _file_sha(rel: str):
+    path = os.path.join(pkg_dir(), "..", "..", rel)
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def _provenance() -> dict:
+    """D-2: execution provenance. GitHub variables are None outside Actions."""
+    e = os.environ.get
+    return {"git_sha": e("GITHUB_SHA"), "workflow_ref": e("GITHUB_WORKFLOW_REF"),
+            "workflow_sha": e("GITHUB_WORKFLOW_SHA"), "run_id": e("GITHUB_RUN_ID"),
+            "run_attempt": e("GITHUB_RUN_ATTEMPT"),
+            "cli_sha256": _file_sha("scripts/run_gateb_g2b.py"),
+            "workflow_file_sha256": _file_sha(".github/workflows/gateb-g2b.yml")}
+
+
+def _check_provenance(pv) -> None:
+    _need(isinstance(pv, dict) and set(pv) == set(PROVENANCE_KEYS)
+          and all(pv[k] is None or isinstance(pv[k], str) for k in pv), "PROVENANCE", "provenance")
+
+
+def _stage_provenance(pvs: set) -> dict | None:
+    """One provenance per stage run (run_attempt may differ: re-run of failed jobs)."""
+    keys = {canonical({k: json.loads(p)[k] for k in PROVENANCE_STAGE_KEYS}) for p in pvs}
+    _need(len(keys) <= 1, "PROVENANCE", "records come from different commits / runs / CLI")
+    return json.loads(keys.pop()) if keys else None
+
+
 def check_stage_env(cal_env: dict, env: dict) -> None:
     """Stage 1 (and repro) must run on the calibration's generator environment."""
     _need(all(cal_env.get(k) == env.get(k) for k in GENERATOR_ENV_KEYS), "ENV_MISMATCH",
@@ -400,8 +534,18 @@ def run_shard(cal: dict, s: int, g: int, r_from: int, r_to: int, *, area: int = 
     _need([s, g] in cal["K"], "UNEXPECTED_CELL", f"{s},{g} not in K")
     params = params_for(cal, s, g)
     trace: list = []
-    cells, _used, seeds = M.run_cell(s, g, params, range(r_from, r_to), area=area, v=v,
-                                     b_inner=b_inner, block_len=block_len, trace=trace)
+    try:
+        cells, _used, seeds = M.run_cell(s, g, params, range(r_from, r_to), area=area, v=v,
+                                         b_inner=b_inner, block_len=block_len, trace=trace)
+    except M.SampleIntegrityError as e:
+        # never aggregated: the shard becomes an explicit failure record (merge stops)
+        return {"kind": SHARD_FAILURE_KIND, "schema": SCHEMA, "prereg": C.PREREG_VERSION,
+                "numeric_spec": NUMERIC_SPEC, "area": area, "v": v, "s": s, "g": g,
+                "r_from": r_from, "r_to": r_to, "where": e.where, "counts": e.counts,
+                "first": e.first, "calibration_sha256": cal["calibration_sha256"],
+                "stat_modules_sha256": V.stat_modules_sha256(pkg_dir()),
+                "orchestrator_sha256": orchestrator_sha256(pkg_dir()), "env": _env(),
+                "provenance": _provenance()}
     bits, digests = {}, {}
     for p in M.PROCEDURE_ORDER:
         bits[p] = {"md": "".join("1" if row[p][0] else "0" for _r, row in trace),
@@ -413,6 +557,7 @@ def run_shard(cal: dict, s: int, g: int, r_from: int, r_to: int, *, area: int = 
             "calibration_sha256": cal["calibration_sha256"], "params": _params_dict(params),
             "stat_modules_sha256": V.stat_modules_sha256(pkg_dir()),
             "orchestrator_sha256": orchestrator_sha256(pkg_dir()), "env": _env(),
+            "numeric_spec": NUMERIC_SPEC, "provenance": _provenance(),
             "cells": {p: dataclasses.asdict(c) for p, c in cells.items()},
             "bits": bits, "digests": digests, "boot_seeds": [f"{x:016x}" for x in seeds]}
 
@@ -457,6 +602,8 @@ def validate_shard(rec: dict, cal: dict, *, area: int, v: int, r_range: tuple,
     _need(r_range[0] <= a < b <= r_range[1], "MALFORMED", "r range")
     _need(rec.get("params") == _params_dict(params_for(cal, s, g)), "PROVENANCE", "params")
     _check_env(rec.get("env"))
+    _need(rec.get("numeric_spec") == NUMERIC_SPEC, "PROVENANCE", "numeric_spec")
+    _check_provenance(rec.get("provenance"))
     n = b - a
     cells, bits, dig = rec.get("cells"), rec.get("bits"), rec.get("digests")
     procs = set(M.PROCEDURE_ORDER)
@@ -479,29 +626,130 @@ def validate_shard(rec: dict, cal: dict, *, area: int, v: int, r_range: tuple,
           and all(isinstance(x, str) and len(x) == 16 for x in seeds), "MALFORMED", "boot seeds")
 
 
+def validate_failure_record(rec: dict, cal: dict, *, area: int, v: int, r_range: tuple,
+                            expected_stat_sha: str, expected_orch_sha: str) -> None:
+    """A SAMPLE_INTEGRITY finding counts only if the failure record itself is valid and
+    belongs to this calibration, code and assigned shard range."""
+    _need(rec.get("kind") == SHARD_FAILURE_KIND and rec.get("schema") == SCHEMA, "MALFORMED",
+          "failure kind/schema")
+    _need(rec.get("prereg") == C.PREREG_VERSION and rec.get("numeric_spec") == NUMERIC_SPEC,
+          "PROVENANCE", "failure prereg/numeric_spec")
+    _need(rec.get("calibration_sha256") == cal["calibration_sha256"], "PROVENANCE",
+          "failure calibration sha")
+    _need(rec.get("stat_modules_sha256") == expected_stat_sha
+          and rec.get("orchestrator_sha256") == expected_orch_sha, "PROVENANCE", "failure code sha")
+    s, g, a, b = rec.get("s"), rec.get("g"), rec.get("r_from"), rec.get("r_to")
+    _need(rec.get("area") == area and rec.get("v") == v, "PROVENANCE", "failure area/v")
+    _need(all(_is_int(x) for x in (s, g, a, b)) and [s, g] in cal["K"]
+          and r_range[0] <= a < b <= r_range[1], "MALFORMED", "failure shard range")
+    w = rec.get("where")
+    _need(isinstance(w, dict) and set(w) == {"area", "v", "s", "g", "r"}
+          and (w["area"], w["v"], w["s"], w["g"]) == (area, v, s, g)
+          and _is_int(w["r"]) and a <= w["r"] < b, "MALFORMED", "failure location outside its shard")
+    cnt = rec.get("counts")
+    _need(isinstance(cnt, dict) and set(cnt) == set(M.INTEGRITY_TYPES)
+          and all(_is_nat(cnt[t]) for t in cnt) and sum(cnt.values()) > 0, "MALFORMED",
+          "failure counts")
+    _check_first(rec.get("first"), cnt, g, context="stage1")
+    _check_env(rec.get("env"))
+    _check_provenance(rec.get("provenance"))
+
+
+def validate_manifest(man: dict, cal: dict) -> None:
+    _need(isinstance(man, dict) and man.get("kind") == JOB_MANIFEST_KIND
+          and man.get("schema") == SCHEMA and man.get("numeric_spec") == NUMERIC_SPEC,
+          "MALFORMED", "manifest kind")
+    _need(man.get("calibration_sha256") == cal["calibration_sha256"], "PROVENANCE",
+          "manifest calibration sha")
+    lists = [man.get(k) for k in ("assigned", "completed", "not_run")]
+    _need(all(isinstance(x, list) and all(isinstance(t, list) and len(t) == 4
+                                          and all(_is_int(y) for y in t) for t in x)
+              for x in lists), "MALFORMED", "manifest shard lists")
+    assigned, done, not_run = (list(map(tuple, x)) for x in lists)
+    status, failed = man.get("status"), man.get("failed")
+    _need(status in ("completed", "failed", "error"), "MALFORMED", "manifest status")
+    _need(failed is None or (isinstance(failed, dict) and isinstance(failed.get("shard"), list)
+                             and len(failed["shard"]) == 4
+                             and all(_is_int(y) for y in failed["shard"])),
+          "MALFORMED", "manifest failed shard")
+    fl = [tuple(failed["shard"])] if failed is not None else []
+    _need(sorted(done + fl + not_run) == sorted(assigned), "MALFORMED", "manifest partition")
+    _need((status == "failed") == bool(fl) and (status != "completed" or not not_run),
+          "MALFORMED", "manifest status vs lists")
+
+
+def _partition_diagnostics(k: list, entries: list, r_range: tuple) -> dict:
+    """entries: (s, g, r_from, r_to, kind). Every problem, not only the first."""
+    lo, hi = r_range
+    by: dict = {}
+    for s, g, a, b, kind in entries:
+        by.setdefault((s, g), []).append((a, b, kind))
+    missing = [list(c) for c in k if c not in by]
+    gaps, overlaps = [], []
+    for c in k:
+        pos = lo
+        for a, b, kind in sorted(by.get(c, [])):
+            if a < pos:
+                overlaps.append([c[0], c[1], a])
+            elif a > pos:
+                gaps.append([c[0], c[1], pos, a])
+            pos = max(pos, b)
+        if c in by and pos < hi:
+            gaps.append([c[0], c[1], pos, hi])
+    return {"missing_cells": missing, "gaps": gaps, "overlaps": overlaps}
+
+
 def merge_stage1(shards: Iterable[dict], cal: dict, *, expected_stat_sha: str,
                  expected_orch_sha: str, area: int = M.AREA_STAGE1, v: int = 0,
                  r_range: tuple = M.STAGE1_R, b_inner: int = C.SIM_INNER_REPS,
-                 block_len: int = C.BLOCK_LENGTH) -> dict:
+                 block_len: int = C.BLOCK_LENGTH, manifests: Iterable[dict] | None = None) -> dict:
     verify_calibration(cal)
     _need(cal["subsets_ok"], "SUBSETS", "a true-null subset has no K cell")
     check_calibration_code(cal, expected_stat_sha, expected_orch_sha)
+    shards = list(shards)
+    manifests = list(manifests or [])
+    for man in manifests:
+        validate_manifest(man, cal)
     by_cell: dict = {}
-    shard_shas, envs = [], set()
+    failures, entries = [], []
+    shard_shas, envs, pvs = [], set(), set()
     for rec in shards:
-        validate_shard(rec, cal, area=area, v=v, r_range=r_range,
-                       expected_stat_sha=expected_stat_sha, expected_orch_sha=expected_orch_sha,
-                       b_inner=b_inner, block_len=block_len)
-        by_cell.setdefault((rec["s"], rec["g"]), []).append(rec)
+        if isinstance(rec, dict) and rec.get("kind") == SHARD_FAILURE_KIND:
+            # validated like a shard: a malformed or foreign failure is MALFORMED /
+            # PROVENANCE, never accepted as an integrity finding
+            validate_failure_record(rec, cal, area=area, v=v, r_range=r_range,
+                                    expected_stat_sha=expected_stat_sha,
+                                    expected_orch_sha=expected_orch_sha)
+            failures.append(rec)
+        else:
+            validate_shard(rec, cal, area=area, v=v, r_range=r_range,
+                           expected_stat_sha=expected_stat_sha, expected_orch_sha=expected_orch_sha,
+                           b_inner=b_inner, block_len=block_len)
+            by_cell.setdefault((rec["s"], rec["g"]), []).append(rec)
+        entries.append((rec["s"], rec["g"], rec["r_from"], rec["r_to"], rec["kind"]))
         shard_shas.append(sha256_of(rec))
         envs.add(canonical(rec["env"]))
-    _need(len(envs) <= 1, "ENV_MISMATCH", "shards ran under different environments")
+        pvs.add(canonical(rec["provenance"]))
+    k = [tuple(c) for c in cal["K"]]
+    diag = _partition_diagnostics(k, entries, r_range)
+    diag["identical_files"] = len(shard_shas) - len(set(shard_shas))
+    diag["not_run"] = sorted({tuple(t) for m in manifests for t in m["not_run"]})
+    diag["integrity_failures"] = [
+        {"s": f["s"], "g": f["g"], "r_from": f["r_from"], "r_to": f["r_to"], "r": f["where"]["r"],
+         "counts": f["counts"], "first": f["first"]} for f in sorted(
+            failures, key=lambda f: (f["s"], f["g"], f["r_from"]))]
+    _need(len(envs) <= 1, "ENV_MISMATCH", "shards ran under different environments", )
     if envs:
         check_stage_env(cal["env"], json.loads(next(iter(envs))))
-    _need(len(shard_shas) == len(set(shard_shas)), "DUPLICATE", "identical shard files")
-    k = [tuple(c) for c in cal["K"]]
-    missing = [c for c in k if c not in by_cell]
-    _need(not missing, "MISSING_CELL", f"{len(missing)} cells, first {missing[:3]}")
+    stage_pv = _stage_provenance(pvs)
+    if failures:      # fail closed; all partition findings are reported alongside
+        tot = {t: sum(f["counts"][t] for f in failures) for t in M.INTEGRITY_TYPES}
+        raise MergeError("SAMPLE_INTEGRITY", f"{len(failures)} shards; counts {tot}", diag)
+    _need(diag["identical_files"] == 0, "DUPLICATE", "identical shard files", diag)
+    _need(not diag["missing_cells"], "MISSING_CELL",
+          f"{len(diag['missing_cells'])} cells, first {diag['missing_cells'][:3]}", diag)
+    _need(not diag["overlaps"], "DUPLICATE", f"overlapping r, first {diag['overlaps'][:3]}", diag)
+    _need(not diag["gaps"], "MISSING_SHARD", f"gaps, first {diag['gaps'][:3]}", diag)
     lo, hi = r_range
     out_cells, all_seeds = [], []
     for s, g in k:
@@ -536,7 +784,8 @@ def merge_stage1(shards: Iterable[dict], cal: dict, *, expected_stat_sha: str,
             "k_sha256": cal["k_sha256"], "K_size": len(k),
             "stat_modules_sha256": expected_stat_sha, "orchestrator_sha256": expected_orch_sha,
             "env": json.loads(envs.pop()) if shard_shas else None,
-            "env_calibration": cal["env"],
+            "env_calibration": cal["env"], "numeric_spec": NUMERIC_SPEC,
+            "provenance": stage_pv, "provenance_calibration": cal["provenance"],
             "shards": len(shard_shas), "shard_sha256s": sorted(shard_shas),
             "boot_seed_duplicates": M.duplicate_count(all_seeds), "cells": out_cells,
             # partition-independent: identical for any sharding of the same replicates
@@ -545,6 +794,27 @@ def merge_stage1(shards: Iterable[dict], cal: dict, *, expected_stat_sha: str,
     # differs between partitions; cells_sha256 identifies the statistical content.
     body["merged_sha256"] = sha256_of(body)
     return body
+
+
+def _check_stage_pv(pv) -> None:
+    _need(isinstance(pv, dict) and set(pv) == set(PROVENANCE_STAGE_KEYS)
+          and all(pv[k] is None or isinstance(pv[k], str) for k in pv), "PROVENANCE",
+          "stage provenance structure")
+
+
+def check_cross_stage_provenance(pv_stage1, pv_cal, pv_cal_recorded) -> dict:
+    """Policy (see CROSS_STAGE_EQUAL): structures must be valid; the calibration
+    provenance recorded in the merged file must equal the calibration's; CLI and
+    workflow file shas must be equal across the stages (null on one side only is a
+    mismatch). git_sha / run_id may differ. Returns the comparison for reporting."""
+    for pv in (pv_stage1, pv_cal, pv_cal_recorded):
+        _check_stage_pv(pv)
+    _need(pv_cal_recorded == pv_cal, "PROVENANCE", "merged file names another calibration run")
+    for key in CROSS_STAGE_EQUAL:
+        _need(pv_stage1[key] == pv_cal[key], "PROVENANCE", f"{key} differs between stages")
+    return {"same_commit": pv_stage1["git_sha"] == pv_cal["git_sha"],
+            "complete": all(pv[key] is not None for pv in (pv_stage1, pv_cal)
+                            for key in SELECTION_REQUIRED)}
 
 
 def verify_merged(merged: dict, cal: dict, *, expected_stat_sha: str | None = None,
@@ -564,6 +834,10 @@ def verify_merged(merged: dict, cal: dict, *, expected_stat_sha: str | None = No
           and merged["k_sha256"] == cal["k_sha256"], "PROVENANCE", "calibration / K")
     _need([[c["s"], c["g"]] for c in merged["cells"]] == cal["K"], "MISSING_CELL", "merged cells != K")
     _need(sha256_of(merged["cells"]) == merged.get("cells_sha256"), "PROVENANCE", "cells checksum")
+    _need(merged.get("numeric_spec") == NUMERIC_SPEC and cal.get("numeric_spec") == NUMERIC_SPEC,
+          "PROVENANCE", "numeric_spec")
+    check_cross_stage_provenance(merged.get("provenance"), cal.get("provenance"),
+                                 merged.get("provenance_calibration"))
     n = merged["r_range"][1] - merged["r_range"][0]
     for c in merged["cells"]:
         _need(set(c["procedures"]) == set(M.PROCEDURE_ORDER), "MALFORMED", "merged procedures")
@@ -594,6 +868,10 @@ def select(merged: dict, cal: dict) -> dict:
     verify_merged(merged, cal)
     _need(merged["area"] == M.AREA_STAGE1 and merged["r_range"] == list(M.STAGE1_R),
           "PROVENANCE", "selection uses area 2, r 1000-2999 only")
+    pv = check_cross_stage_provenance(merged["provenance"], cal["provenance"],
+                                      merged["provenance_calibration"])
+    _need(pv["complete"], "PROVENANCE",
+          "selection requires complete Actions provenance for calibration and stage 1")
     cells = cells_from_merged(merged)
     k = [tuple(c) for c in cal["K"]]
     proc = M.select_stage1(cells, k)
@@ -618,6 +896,10 @@ def report(merged: dict, cal: dict) -> dict:
     out = {"K_size": k, "k_sha256": cal["k_sha256"], "excluded": cal["excluded"],
            "cells_sha256": merged["cells_sha256"], "env_stage1": merged["env"],
            "env_calibration": cal["env"],
+           "provenance_stage1": merged["provenance"],
+           "provenance_calibration": cal["provenance"],
+           "provenance_cross_stage": check_cross_stage_provenance(
+               merged["provenance"], cal["provenance"], merged["provenance_calibration"]),
            "runner_image_same_as_calibration": all(
                merged["env"].get(x) == cal["env"].get(x)
                for x in ("runner_image_os", "runner_image_version")),
@@ -682,8 +964,20 @@ def repro_check(merged: dict, cal: dict, *, b_inner: int = C.SIM_INNER_REPS,
     for s, g in repro_pick(merged["merged_sha256"], cal["K"]):
         rec = run_shard(cal, s, g, lo, lo + REPRO_PREFIX, area=merged["area"], v=merged["v"],
                         b_inner=b_inner, block_len=block_len)
+        if rec["kind"] == SHARD_FAILURE_KIND:
+            out.append({"s": s, "g": g, "reps": REPRO_PREFIX, "identical": False,
+                        "integrity_failure": {"counts": rec["counts"], "first": rec["first"]}})
+            continue
         same = all(rec["digests"][p] == rows[(s, g)]["procedures"][p]["repro_prefix"]
                    for p in M.PROCEDURE_ORDER)
         out.append({"s": s, "g": g, "reps": REPRO_PREFIX, "identical": same})
+    env, menv = _env(), merged["env"]
+    # D-4: report the environment comparison explicitly; a different runner image is
+    # not assumed to be numerically irrelevant, it is shown next to the result.
     return {"merged_sha256": merged["merged_sha256"], "cells": out,
-            "all_identical": all(c["identical"] for c in out), "env": _env()}
+            "all_identical": all(c["identical"] for c in out), "env": env,
+            "env_stage1": menv,
+            "generator_env_same": all(env.get(k) == menv.get(k) for k in GENERATOR_ENV_KEYS),
+            "runner_image_same": all(env.get(k) == menv.get(k)
+                                     for k in ("runner_image_os", "runner_image_version")),
+            "provenance": _provenance()}

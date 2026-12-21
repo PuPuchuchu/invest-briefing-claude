@@ -26,6 +26,14 @@ PROCS = M.PROCEDURE_ORDER
 ENV = {"numpy": "2.2.6", "python": "3.12.16", "bitgenerator": "PCG64", "tuple_rule": M.TUPLE_RULE,
        "runner_image_os": "ubuntu24", "runner_image_version": "20261214.1"}
 NUM0 = {k: 0 for k in g2b.NUMERICAL_KEYS}
+PV0 = {"git_sha": "a" * 40, "workflow_ref": "o/r/.github/workflows/gateb-g2b.yml@refs/heads/x",
+       "workflow_sha": "a" * 40, "run_id": "1001", "run_attempt": "1",
+       "cli_sha256": "c" * 64, "workflow_file_sha256": "d" * 64}   # complete Actions-like
+PV_STAGE = {k: PV0[k] for k in g2b.PROVENANCE_STAGE_KEYS}
+FIRST_SAMPLE = {"type": "excess_nonfinite", "sample": 5, "dataset": 7, "stock": 3, "session": 40,
+                "direction": 1}
+SI0 = {"invalid_evaluations": {ph: 0 for ph in g2b.INTEGRITY_PHASES},
+       "invalid_samples": {t: 0 for t in M.INTEGRITY_TYPES}, "first": None}
 
 
 # ---------------------------------------------------------------------------
@@ -45,6 +53,8 @@ def cal_record(s, g, cls="FEASIBLE"):
             "restarted": cls == "GRID_INFEASIBLE",
             "chunks": [10, 8 if cls == "GRID_INFEASIBLE" else 0],
             "numerical": dict(NUM0), "kappa": sim.KAPPA, "env": dict(ENV),
+            "numeric_spec": g2b.NUMERIC_SPEC, "provenance": dict(PV0),
+            "sample_integrity": copy.deepcopy(SI0),
             "newton_windows": sim.CALIB_MIN_WINDOWS, "grid_windows": 200_000,
             "stat_modules_sha256": STAT, "orchestrator_sha256": ORCH}
 
@@ -86,6 +96,7 @@ def fake_shard(cal, s, g, r0, r1, md=None, branch=None, area=2, v=0):
             "calibration_sha256": cal["calibration_sha256"],
             "params": g2b._params_dict(g2b.params_for(cal, s, g)),
             "stat_modules_sha256": STAT, "orchestrator_sha256": ORCH, "env": dict(ENV),
+            "numeric_spec": g2b.NUMERIC_SPEC, "provenance": dict(PV0),
             "cells": cells, "bits": bits, "digests": dig,
             "boot_seeds": [f"{rng.getrandbits(64):016x}" for _ in range(n)]}
 
@@ -390,9 +401,11 @@ def test_repro_pick_is_fixed(cal):
 # end to end on the G2a tuples (area 4, v 0, s 0, g 7)
 
 def _cal_with_env(env):
+    """Calibration recorded in `env` with this checkout's provenance (CLI/workflow shas)."""
     rs = cal_records()
     for r in rs:
         r["env"] = dict(env)
+        r["provenance"] = g2b._provenance()
     return _merge_cal(rs)
 
 
@@ -403,6 +416,7 @@ def test_real_shard_validates_and_reproduces(monkeypatch):
               if (s, g) != (0, 7)]
     for o in others:
         o["env"] = dict(real["env"])
+        o["provenance"] = dict(real["provenance"])
         o["b_inner"] = 99
     m = merge(others + [real], cal, area=4, r_range=(0, 100), b_inner=99)
     row = next(c for c in m["cells"] if (c["s"], c["g"]) == (0, 7))
@@ -455,7 +469,7 @@ def test_cli_stage1_needs_confirm_and_merge_fails_closed(tmp_path, cal, shards):
 # calibration control flow on a synthetic pilot (no simulation)
 
 def _fake_pilot(kind):
-    def pilot(g, v, n, p, size=100, kappa=sim.KAPPA):
+    def pilot(g, v, n, p, size=100, kappa=sim.KAPPA, integrity=None):
         if kind == "nan_grid" and v == 1:
             return {q: float("nan") for q in C.QUESTIONS}
         if kind == "linear":
@@ -666,7 +680,7 @@ def test_env_records_runner_image(monkeypatch):
 
 def _patch(monkeypatch, fn):
     monkeypatch.setattr(M, "chunk_count", lambda *a, **k: 1)
-    monkeypatch.setattr(M, "pilot_d", lambda g, v, n, p, size=100, kappa=sim.KAPPA: fn(v, p))
+    monkeypatch.setattr(M, "pilot_d", lambda g, v, n, p, size=100, kappa=sim.KAPPA, integrity=None: fn(v, p))
 
 
 def _d(x):
@@ -1019,3 +1033,655 @@ def test_merged_code_sha_checked_independently_of_calibration(cal, shards, field
     with pytest.raises(g2b.MergeError) as e:
         g2b.verify_merged(m, cal)
     assert e.value.code == "PROVENANCE"
+
+
+# ---------------------------------------------------------------------------
+# R3: sample-level numerical integrity (gateb-numeric-integrity-v1), provenance (D-2),
+# repro environment reporting (D-4). No area-2 / area-3 tuples are used.
+
+def _market_and_samples(params=sim.NULL_PARAMS):
+    """One G2a-tuple data set (area 4, v 0, s 0, g 7, r 0), built like make_dataset."""
+    rng = M.data_rng(4, 0, 0, 7, 0)
+    t_len, rho, d = sim.COMBOS[7]
+    n_lv = t_len + C.HOLD_DAYS - 1
+    buy, sell = sim.level_paths(rng, 1, n_lv, d), sim.level_paths(rng, 1, n_lv, d)
+    mkt = sim.prices(sim.draw_shocks(rng, 1, sim.PRE + n_lv), buy, sell, rho, params, sim.KAPPA)
+    return mkt, sim.build_samples(mkt, buy, sell, t_len)
+
+
+def test_clean_data_has_no_integrity_findings():
+    mkt, sm = _market_and_samples()
+    counts, first = M.integrity_counts(mkt, sm)
+    assert counts == {t: 0 for t in M.INTEGRITY_TYPES} and first is None
+    assert np.isnan(mkt.opens[..., 0]).all() and np.isnan(mkt.spy_open[..., 0]).all()  # by design
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize("array,index", [("closes", (0, 3, 300)), ("opens", (0, 5, 1)),
+                                         ("spy_close", (0, 10)), ("spy_open", (0, 7))])
+def test_injected_price_values_are_detected(bad, array, index):
+    mkt, sm = _market_and_samples()
+    getattr(mkt, array)[index] = bad
+    counts, first = M.integrity_counts(mkt, sm)
+    assert counts["price_nonfinite"] == 1 and sum(counts.values()) == 1
+    assert first["type"] == "price_nonfinite" and first["array"] == array
+    assert first["index"] == list(index)
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0])
+def test_nonpositive_prices_are_detected(value):
+    mkt, sm = _market_and_samples()
+    mkt.closes[0, 2, 100] = value
+    counts, first = M.integrity_counts(mkt, sm)
+    assert counts["price_nonpositive"] == 1 and first["type"] == "price_nonpositive"
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize("field", ["excess", "mdd", "sigma"])
+def test_injected_sample_values_are_detected(bad, field):
+    mkt, sm = _market_and_samples()
+    getattr(sm, field)[17] = bad
+    counts, first = M.integrity_counts(mkt, sm)
+    assert counts[f"{field}_nonfinite"] == 1 and sum(counts.values()) == 1
+    assert first["type"] == f"{field}_nonfinite" and first["sample"] == 17
+    assert first["stock"] == int(sm.stock[17]) and first["session"] == int(sm.session[17])
+
+
+def test_nan_would_otherwise_be_a_silent_non_event():
+    """The gap this closes: NaN compares False, so the sample looks like a non-event."""
+    mkt, sm = _market_and_samples()
+    sm.excess[0] = np.nan
+    out, under, _b3, _v = sim.events(sm)
+    assert not out[0] and not under[0]
+
+
+def _poisoned_prices(bad=np.inf):
+    real = sim.prices
+
+    def prices(*a, **k):
+        mkt = real(*a, **k)
+        mkt.closes[..., -1] = bad
+        return mkt
+    return prices
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_make_dataset_refuses_invalid_samples(monkeypatch, bad):
+    monkeypatch.setattr(M.sim, "prices", _poisoned_prices(bad))
+    with pytest.raises(M.SampleIntegrityError) as e:
+        M.make_dataset(sim.SCENARIOS[0], 7, 0, sim.NULL_PARAMS, area=4, v=0)
+    assert e.value.where == {"area": 4, "v": 0, "s": 0, "g": 7, "r": 0}
+    assert e.value.counts["price_nonfinite"] > 0
+    assert isinstance(e.value, S.InvariantViolation)
+
+
+def test_pilot_returns_nan_and_counts_on_invalid_samples(monkeypatch):
+    ok = M.pilot_d(7, 0, 1, sim.NULL_PARAMS, size=3)
+    assert all(math.isfinite(v) for v in ok.values())
+    monkeypatch.setattr(M.sim, "prices", _poisoned_prices())
+    found = {}
+    d = M.pilot_d(7, 0, 2, sim.NULL_PARAMS, size=3, integrity=found)
+    assert all(math.isnan(v) for v in d.values())
+    assert found["price_nonfinite"] > 0 and found["first"]["chunk"] == 0
+
+
+def _integrity_pilot(bad_when):
+    def pilot(g, v, n, p, size=100, kappa=sim.KAPPA, integrity=None):
+        if bad_when(v, p):
+            if integrity is not None:
+                integrity["excess_nonfinite"] = integrity.get("excess_nonfinite", 0) + 4
+                integrity.setdefault("first", {"type": "excess_nonfinite", "chunk": 0, "v": v})
+            return {q: float("nan") for q in C.QUESTIONS}
+        return _kinked(v, p)
+    return pilot
+
+
+def test_invalid_grid_samples_with_solution_are_recorded(monkeypatch):
+    monkeypatch.setattr(M, "chunk_count", lambda *a, **k: 1)
+    monkeypatch.setattr(M, "pilot_d", _integrity_pilot(lambda v, p: v == 1 and p.mu_b > 0.1))
+    c = M.calibrate("S1a", 0)
+    assert c.classification == "FEASIBLE"
+    assert c.integrity["invalid_evaluations"]["grid"] == c.numerical["grid_nonfinite"] == 2
+    assert c.integrity["invalid_samples"]["excess_nonfinite"] == 8
+    assert c.integrity["first"]["phase"] == "grid"
+
+
+def test_invalid_samples_without_solution_are_numerical_failure(monkeypatch):
+    monkeypatch.setattr(M, "chunk_count", lambda *a, **k: 1)
+    capped = lambda v, p: _d(0.1 * math.tanh(100.0 * p.mu_b))              # noqa: E731
+    def pilot(g, v, n, p, size=100, kappa=sim.KAPPA, integrity=None):
+        if v == 1 and p.mu_b > 0.1:
+            return _integrity_pilot(lambda *_: True)(g, v, n, p, integrity=integrity)
+        return capped(v, p)
+    monkeypatch.setattr(M, "pilot_d", pilot)
+    c = M.calibrate("S1b", 0)
+    assert c.classification == M.NUMERICAL_FAILURE                    # never GRID_INFEASIBLE
+
+
+def test_invalid_null_cell_is_numerical_failure(monkeypatch):
+    monkeypatch.setattr(M, "chunk_count", lambda *a, **k: 1)
+    monkeypatch.setattr(M, "pilot_d", _integrity_pilot(lambda v, p: True))
+    c = M.calibrate("S0", 7)
+    assert c.classification == M.NUMERICAL_FAILURE
+    assert c.integrity["invalid_evaluations"]["null"] == 1
+
+
+def test_calibration_record_carries_integrity_and_merge_checks_it(monkeypatch):
+    monkeypatch.setattr(M, "chunk_count", lambda *a, **k: 1)
+    monkeypatch.setattr(M, "pilot_d", _integrity_pilot(lambda v, p: v == 1 and p.mu_b > 0.1))
+    rec, _rt = g2b.run_calibration_task(1, 0)
+    assert rec["sample_integrity"]["invalid_evaluations"]["grid"] == 2
+    assert rec["numeric_spec"] == g2b.NUMERIC_SPEC and set(rec["provenance"]) == set(g2b.PROVENANCE_KEYS)
+    json.dumps(rec, allow_nan=False)
+
+
+@pytest.mark.parametrize("mutate,code", [
+    (lambda r: r["sample_integrity"]["invalid_evaluations"].update(newton=1), "MALFORMED"),
+    (lambda r: r["sample_integrity"]["invalid_samples"].update(mdd_nonfinite=3), "MALFORMED"),
+    (lambda r: r["sample_integrity"].pop("first"), "MALFORMED"),
+    (lambda r: r["sample_integrity"]["invalid_samples"].update(price_nonfinite=-1), "MALFORMED"),
+    (lambda r: r.update(numeric_spec="other"), "PROVENANCE"),
+    (lambda r: r.update(provenance={"git_sha": "x"}), "PROVENANCE"),
+])
+def test_merge_rejects_malformed_integrity(mutate, code):
+    rs = cal_records()
+    mutate(rs[EFFECT])
+    _expect(rs, code)
+
+
+def test_grid_invalid_evaluations_must_be_nonfinite_grid_points():
+    rs = cal_records()
+    r = rs[EFFECT]
+    r.update(restarted=True, chunks=[10, 8], newton_iters=4)
+    r["sample_integrity"]["invalid_evaluations"]["grid"] = 2
+    r["sample_integrity"]["invalid_samples"]["excess_nonfinite"] = 5
+    r["sample_integrity"]["first"] = dict(FIRST_SAMPLE, phase="grid", v=1, chunk=3)
+    _expect(rs, "CLASS_INCONSISTENT")                    # grid_nonfinite is 0
+    r["numerical"]["grid_nonfinite"] = 2
+    assert _merge_cal(rs)["integrity_totals"]["invalid_evaluations"]["grid"] == 2
+
+
+def test_settled_null_cell_with_invalid_samples_is_inconsistent():
+    rs = cal_records()
+    rs[0]["sample_integrity"]["invalid_evaluations"]["null"] = 1
+    rs[0]["sample_integrity"]["invalid_samples"]["sigma_nonfinite"] = 1
+    rs[0]["sample_integrity"]["first"] = dict(FIRST_SAMPLE, type="sigma_nonfinite", phase="null",
+                                              v=0, chunk=2)
+    _expect(rs, "CLASS_INCONSISTENT")
+
+
+def test_stage1_shard_with_invalid_samples_becomes_failure_record(monkeypatch):
+    cal = _cal_with_env(g2b._env())
+    monkeypatch.setattr(M.sim, "prices", _poisoned_prices(np.nan))
+    rec = g2b.run_shard(cal, 0, 7, 0, 3, area=4, v=0, b_inner=9)        # G2a tuples only
+    assert rec["kind"] == g2b.SHARD_FAILURE_KIND and rec["where"]["r"] == 0
+    assert rec["counts"]["price_nonfinite"] > 0 and "cells" not in rec
+    json.dumps(rec, allow_nan=False)
+    rec = dict(rec, area=2, v=0, r_from=1000, r_to=2000, where=dict(rec["where"], area=2, r=1000))
+    sh = [x for x in all_shards(cal) if (x["s"], x["g"], x["r_from"]) != (0, 7, 1000)]
+    for x in sh:
+        x.update(env=dict(rec["env"]), provenance=dict(rec["provenance"]))
+    with pytest.raises(g2b.MergeError) as e:
+        merge(sh + [rec], cal)
+    assert e.value.code == "SAMPLE_INTEGRITY"
+    assert e.value.diagnostics["integrity_failures"][0]["r"] == 1000
+    assert not e.value.diagnostics["gaps"] and not e.value.diagnostics["overlaps"]
+
+
+def test_cli_stage1_writes_failure_and_exits(monkeypatch, tmp_path, capsys):
+    mod, cp = _cli(), tmp_path / "cal.json"
+    cp.write_text(json.dumps(_small_k_cal()))
+    fail = {"kind": g2b.SHARD_FAILURE_KIND, "where": {"r": 1000}, "counts": {"price_nonfinite": 1},
+            "first": {"type": "price_nonfinite", "array": "closes", "index": [0, 1, 300]}}
+    monkeypatch.setattr(mod.g2b, "run_shard", lambda *a, **k: fail)      # no random numbers drawn
+    with pytest.raises(SystemExit) as e:
+        mod.main(["s1-run", "--cal", str(cp), "--job", "0", "--out-dir", str(tmp_path / "o"),
+                  "--confirm", "STAGE1"])
+    assert e.value.code == 5
+    assert len(list((tmp_path / "o").glob("shard_*.json"))) == 1
+
+
+def test_repro_reports_integrity_failure_and_environment(monkeypatch):
+    cal = _cal_with_env(g2b._env())
+    real = g2b.run_shard(cal, 0, 7, 0, 100, area=4, v=0, b_inner=99)
+    others = [fake_shard(cal, s, g, 0, 100, area=4) for s, g in map(tuple, cal["K"]) if (s, g) != (0, 7)]
+    for o in others:
+        o.update(env=dict(real["env"]), provenance=dict(real["provenance"]), b_inner=99)
+    m = merge(others + [real], cal, area=4, r_range=(0, 100), b_inner=99)
+    monkeypatch.setattr(g2b, "repro_pick", lambda sha, k, n=3: [[0, 7]])
+    ok = g2b.repro_check(m, cal, b_inner=99)
+    assert ok["all_identical"] and ok["generator_env_same"] and ok["runner_image_same"]
+    assert ok["env_stage1"] == m["env"]
+    monkeypatch.setattr(M.sim, "prices", _poisoned_prices())
+    bad = g2b.repro_check(m, cal, b_inner=99)
+    assert not bad["all_identical"] and "integrity_failure" in bad["cells"][0]
+
+
+def test_provenance_is_recorded_and_must_agree_within_a_stage(monkeypatch, cal, shards):
+    monkeypatch.setenv("GITHUB_SHA", "a" * 40)
+    monkeypatch.setenv("GITHUB_RUN_ID", "123")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    pv = g2b._provenance()
+    assert pv["git_sha"] == "a" * 40 and pv["run_id"] == "123"
+    assert pv["cli_sha256"] and pv["workflow_file_sha256"]               # files of this checkout
+    sh = copy.deepcopy(shards)
+    sh[5]["provenance"] = dict(PV0, git_sha="b" * 40)
+    with pytest.raises(g2b.MergeError) as e:
+        merge(sh, cal)
+    assert e.value.code == "PROVENANCE"
+    sh = copy.deepcopy(shards)
+    sh[5]["provenance"] = dict(PV0, run_attempt="2")                      # re-run of a failed job
+    assert merge(sh, cal)["provenance"] == PV_STAGE
+    rs = cal_records()
+    rs[9]["provenance"] = dict(PV0, run_id="999")
+    _expect(rs, "PROVENANCE")
+
+
+def test_report_compares_provenance_of_both_stages(cal, shards):
+    rep = g2b.report(merge(shards, cal), cal)
+    assert rep["provenance_cross_stage"] == {"same_commit": True, "complete": True}
+    assert "provenance_stage1" in rep and "provenance_calibration" in rep
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda x: x.update(numeric_spec="gateb-numeric-integrity-v0"),
+    lambda x: x.pop("numeric_spec"),
+    lambda x: x.update(provenance={"git_sha": "x"}),
+    lambda x: x["provenance"].update(cli_sha256=7),
+])
+def test_shard_numeric_spec_and_provenance_are_validated(cal, shards, mutate):
+    sh = copy.deepcopy(shards)
+    mutate(sh[11])
+    with pytest.raises(g2b.MergeError) as e:
+        merge(sh, cal)
+    assert e.value.code == "PROVENANCE"
+
+
+def test_repro_flags_a_different_runner_image(monkeypatch):
+    cal = _cal_with_env(g2b._env())
+    real = g2b.run_shard(cal, 0, 7, 0, 100, area=4, v=0, b_inner=99)
+    others = [fake_shard(cal, s, g, 0, 100, area=4) for s, g in map(tuple, cal["K"]) if (s, g) != (0, 7)]
+    for o in others:
+        o.update(env=dict(real["env"]), provenance=dict(real["provenance"]), b_inner=99)
+    m = merge(others + [real], cal, area=4, r_range=(0, 100), b_inner=99)
+    monkeypatch.setattr(g2b, "repro_pick", lambda sha, k, n=3: [[0, 7]])
+    monkeypatch.setenv("ImageVersion", "29991231.1")          # generator env unchanged
+    out = g2b.repro_check(m, cal, b_inner=99)
+    assert out["generator_env_same"] and not out["runner_image_same"]
+    assert out["all_identical"]                                 # shown next to the result
+
+
+# ---------------------------------------------------------------------------
+# R3.1: failure-record validation, job manifests, partition diagnostics,
+# first-location validation, merged-file spec/provenance policy
+
+def fail_rec(cal, s=0, g=0, r0=1000, r1=2000, r=1500, **over):
+    rec = {"kind": g2b.SHARD_FAILURE_KIND, "schema": g2b.SCHEMA, "prereg": C.PREREG_VERSION,
+           "numeric_spec": g2b.NUMERIC_SPEC, "area": 2, "v": 0, "s": s, "g": g,
+           "r_from": r0, "r_to": r1, "where": {"area": 2, "v": 0, "s": s, "g": g, "r": r},
+           "counts": {t: (3 if t == "price_nonfinite" else 0) for t in M.INTEGRITY_TYPES},
+           "first": {"type": "price_nonfinite", "array": "closes", "index": [0, 4, 300]},
+           "calibration_sha256": cal["calibration_sha256"], "stat_modules_sha256": STAT,
+           "orchestrator_sha256": ORCH, "env": dict(ENV), "provenance": dict(PV0)}
+    rec.update(over)
+    return rec
+
+
+def _shards_without(cal, s, g, r0):
+    return [x for x in all_shards(cal) if (x["s"], x["g"], x["r_from"]) != (s, g, r0)]
+
+
+def _merge_code(sh, cal, **kw):
+    with pytest.raises(g2b.MergeError) as e:
+        merge(sh, cal, **kw)
+    return e.value
+
+
+def test_valid_failure_record_gives_sample_integrity(cal):
+    e = _merge_code(_shards_without(cal, 0, 0, 1000) + [fail_rec(cal)], cal)
+    assert e.code == "SAMPLE_INTEGRITY"
+    d = e.diagnostics
+    assert d["integrity_failures"] == [{"s": 0, "g": 0, "r_from": 1000, "r_to": 2000, "r": 1500,
+                                        "counts": fail_rec(cal)["counts"],
+                                        "first": fail_rec(cal)["first"]}]
+    assert d["gaps"] == d["overlaps"] == d["missing_cells"] == [] and d["identical_files"] == 0
+
+
+@pytest.mark.parametrize("over,code", [
+    ({"kind": g2b.SHARD_FAILURE_KIND, "schema": 99}, "MALFORMED"),                     # 1
+    ({"counts": None}, "MALFORMED"),
+    ({"where": {"r": 1500}}, "MALFORMED"),
+    ({"prereg": "v6.8"}, "PROVENANCE"),
+    ({"numeric_spec": "gateb-numeric-integrity-v0"}, "PROVENANCE"),
+    ({"calibration_sha256": "e" * 64}, "PROVENANCE"),                                   # 2
+    ({"stat_modules_sha256": "f" * 64}, "PROVENANCE"),                                  # 3
+    ({"orchestrator_sha256": "f" * 64}, "PROVENANCE"),
+    ({"area": 4}, "PROVENANCE"),
+    ({"env": {"numpy": "2.2.6"}}, "PROVENANCE"),
+    ({"provenance": None}, "PROVENANCE"),
+])
+def test_malformed_or_foreign_failure_records_are_rejected(cal, over, code):
+    e = _merge_code(_shards_without(cal, 0, 0, 1000) + [fail_rec(cal, **over)], cal)
+    assert e.code == code and e.code != "SAMPLE_INTEGRITY"
+
+
+@pytest.mark.parametrize("kw", [
+    {"r": 2000}, {"r": 999}, {"r": 2500},                                               # 4
+    {"r0": 1000, "r1": 3001}, {"s": 1, "g": 0, "r0": 1000, "r1": 2000, "r": 1500, "where": None},
+])
+def test_failure_location_outside_its_shard_is_rejected(cal, kw):
+    where = kw.pop("where", "keep")
+    rec = fail_rec(cal, **kw)
+    if where is None:
+        rec["where"]["s"] = 5                                     # names another cell
+    assert _merge_code(_shards_without(cal, rec["s"], rec["g"], 1000) + [rec], cal).code == "MALFORMED"
+
+
+@pytest.mark.parametrize("counts", [
+    {"price_nonfinite": "3"}, {"price_nonfinite": 3.0}, {"price_nonfinite": -3},          # 5
+    {"price_nonfinite": True}, {"price_nonfinite": 0},
+])
+def test_failure_count_types_are_strict(cal, counts):
+    c = {t: 0 for t in M.INTEGRITY_TYPES}
+    c.update(counts)
+    rec = fail_rec(cal, counts=c)
+    assert _merge_code(_shards_without(cal, 0, 0, 1000) + [rec], cal).code == "MALFORMED"
+
+
+def test_calibration_integrity_count_types_are_strict():
+    for bad in ("2", 2.0, True, None):
+        rs = cal_records()
+        rs[EFFECT]["sample_integrity"]["invalid_samples"]["mdd_nonfinite"] = bad
+        _expect(rs, "MALFORMED")
+
+
+BAD_FIRSTS = [                                                                          # 6
+    None, [], {"type": "other"},
+    {"type": "price_nonfinite", "array": "closes"},
+    {"type": "price_nonfinite", "array": "volume", "index": [0, 1, 300]},
+    {"type": "price_nonfinite", "array": "closes", "index": [0, 1]},
+    {"type": "price_nonfinite", "array": "closes", "index": [0, 18, 300]},
+    {"type": "price_nonfinite", "array": "closes", "index": [0, 1, 99999]},
+    {"type": "price_nonfinite", "array": "opens", "index": [0, 1, 0]},                   # index 0 is by design NaN
+    {"type": "price_nonfinite", "array": "spy_open", "index": [0, 0]},
+    {"type": "price_nonfinite", "array": "closes", "index": [0, 1, -1]},
+    {"type": "price_nonfinite", "array": "closes", "index": [1, 1, 300]},               # stage 1 has one data set
+    {"type": "price_nonfinite", "array": "closes", "index": [0, 1, 300], "extra": 1},
+    {"type": "excess_nonfinite", "sample": 1, "dataset": 0, "stock": 1, "session": 2},  # missing direction
+    {"type": "price_nonpositive", "array": "closes", "index": [0, 1, 300]},             # type without count
+]
+
+
+@pytest.mark.parametrize("first", BAD_FIRSTS)
+def test_malformed_first_location_in_failure_record(cal, first):
+    rec = fail_rec(cal, first=first)
+    assert _merge_code(_shards_without(cal, 0, 0, 1000) + [rec], cal).code == "MALFORMED"
+
+
+def test_sample_first_location_ranges(cal):
+    ok = {"type": "excess_nonfinite", "sample": 9, "dataset": 0, "stock": 17, "session": 98,
+          "direction": 1}
+    c = {t: (1 if t == "excess_nonfinite" else 0) for t in M.INTEGRITY_TYPES}
+    rec = fail_rec(cal, counts=c, first=ok)                       # g 0: T = 100, session < 99
+    assert _merge_code(_shards_without(cal, 0, 0, 1000) + [rec], cal).code == "SAMPLE_INTEGRITY"
+    for k, v in (("session", 99), ("direction", 2), ("stock", 18), ("dataset", 1), ("sample", -1)):
+        rec = fail_rec(cal, counts=c, first=dict(ok, **{k: v}))
+        assert _merge_code(_shards_without(cal, 0, 0, 1000) + [rec], cal).code == "MALFORMED"
+
+
+def _cal_with_first(first, ev=None, samples=None, g_chunks=(10, 8), restarted=True):
+    rs = cal_records()
+    r = rs[EFFECT]
+    r.update(restarted=restarted, chunks=list(g_chunks), newton_iters=4)
+    si = r["sample_integrity"]
+    si["invalid_evaluations"].update(ev or {"grid": 1})
+    si["invalid_samples"].update(samples or {"excess_nonfinite": 2})
+    si["first"] = first
+    r["numerical"]["grid_nonfinite"] = si["invalid_evaluations"]["grid"]
+    return rs
+
+
+def test_calibration_first_location_valid_case_merges():
+    rs = _cal_with_first(dict(FIRST_SAMPLE, phase="grid", v=1, chunk=7))
+    assert _merge_cal(rs)["integrity_totals"]["invalid_samples"]["excess_nonfinite"] == 2
+
+
+@pytest.mark.parametrize("first", [                                                     # 7
+    dict(FIRST_SAMPLE, phase="newton", v=0, chunk=1),       # phase without invalid evaluation
+    dict(FIRST_SAMPLE, phase="grid", v=0, chunk=1),         # grid uses sample variant v 1
+    dict(FIRST_SAMPLE, phase="grid", v=1, chunk=8),         # chunk outside the 8 grid chunks
+    dict(FIRST_SAMPLE, phase="grid", v=1, chunk=-1),
+    dict(FIRST_SAMPLE, phase="other", v=1, chunk=1),
+    dict(FIRST_SAMPLE, type="mdd_nonfinite", phase="grid", v=1, chunk=1),   # type without count
+    dict(FIRST_SAMPLE, dataset=100, phase="grid", v=1, chunk=1),            # pilot chunks hold 100
+    {k: v for k, v in dict(FIRST_SAMPLE, phase="grid", v=1, chunk=1).items() if k != "chunk"},
+    dict(FIRST_SAMPLE, phase="grid", v=1, chunk=1, extra=0),
+])
+def test_calibration_first_location_inconsistencies(first):
+    _expect(_cal_with_first(first), "MALFORMED")
+
+
+def test_calibration_first_price_location():
+    f = {"type": "price_nonfinite", "array": "spy_close", "index": [99, 371], "phase": "grid",
+         "v": 1, "chunk": 0}
+    assert _merge_cal(_cal_with_first(f, samples={"price_nonfinite": 1}))
+    for bad in ({"index": [100, 371]}, {"index": [5, 372]}, {"array": "spy_open", "index": [0, 0]}):
+        _expect(_cal_with_first(dict(f, **bad), samples={"price_nonfinite": 1}), "MALFORMED")
+
+
+def test_job_manifest_records_completed_failed_and_not_run(monkeypatch, tmp_path):     # 8
+    mod, cp = _cli(), tmp_path / "cal.json"
+    cal = _small_k_cal()
+    cp.write_text(json.dumps(cal))
+    calls = []
+
+    def fake_run_shard(c, s, g, r0, r1):                         # draws no random numbers
+        calls.append((s, g, r0, r1))
+        if len(calls) == 3:
+            return fail_rec(cal, s=s, g=g, r0=r0, r1=r1, r=r0 + 7)
+        return {"kind": g2b.SHARD_KIND, "s": s, "g": g, "r_from": r0}
+    monkeypatch.setattr(mod.g2b, "run_shard", fake_run_shard)
+    out = tmp_path / "o"
+    with pytest.raises(SystemExit) as e:
+        mod.main(["s1-run", "--cal", str(cp), "--job", "0", "--n-jobs", "2", "--out-dir", str(out),
+                  "--confirm", "STAGE1"])
+    assert e.value.code == 5
+    man = json.loads((out / "manifest_job000.json").read_text())
+    assert man["status"] == "failed" and man["job"] == 0 and man["n_jobs"] == 2
+    assert man["calibration_sha256"] == cal["calibration_sha256"]
+    assert len(man["assigned"]) == 27 and len(man["completed"]) == 2 and len(man["not_run"]) == 24
+    assert man["failed"]["shard"] == list(calls[2]) and man["failed"]["r"] == calls[2][2] + 7
+    assert man["completed"] == [list(c) for c in calls[:2]] and man["not_run"] == man["assigned"][3:]
+    for key in ("env", "provenance", "stat_modules_sha256", "orchestrator_sha256", "shard_size"):
+        assert key in man
+    g2b.validate_manifest(man, cal)
+    assert len(list(out.glob("shard_*.json"))) == 3
+
+
+def test_job_manifest_on_success_and_on_error(monkeypatch, tmp_path):
+    mod, cp = _cli(), tmp_path / "cal.json"
+    cal = _small_k_cal()
+    cp.write_text(json.dumps(cal))
+    monkeypatch.setattr(mod.g2b, "run_shard",
+                        lambda c, s, g, r0, r1: {"kind": g2b.SHARD_KIND, "s": s})
+    assert mod.main(["s1-run", "--cal", str(cp), "--job", "1", "--n-jobs", "2",
+                     "--out-dir", str(tmp_path / "a"), "--confirm", "STAGE1"]) == 0
+    man = json.loads((tmp_path / "a" / "manifest_job001.json").read_text())
+    assert man["status"] == "completed" and man["not_run"] == [] and man["failed"] is None
+    def boom(*a):
+        raise MemoryError()
+    monkeypatch.setattr(mod.g2b, "run_shard", boom)
+    with pytest.raises(MemoryError):
+        mod.main(["s1-run", "--cal", str(cp), "--job", "1", "--n-jobs", "2",
+                  "--out-dir", str(tmp_path / "b"), "--confirm", "STAGE1"])
+    man = json.loads((tmp_path / "b" / "manifest_job001.json").read_text())
+    assert man["status"] == "error" and man["error"] == "MemoryError" and man["completed"] == []
+    assert man["not_run"] == man["assigned"]
+
+
+def test_manifest_validation(cal):
+    base = {"kind": g2b.JOB_MANIFEST_KIND, "schema": g2b.SCHEMA, "numeric_spec": g2b.NUMERIC_SPEC,
+            "calibration_sha256": cal["calibration_sha256"], "assigned": [[0, 0, 1000, 2000],
+            [0, 1, 1000, 2000]], "completed": [[0, 0, 1000, 2000]], "failed": None,
+            "not_run": [[0, 1, 1000, 2000]], "status": "error"}
+    g2b.validate_manifest(base, cal)
+    for bad, code in ((dict(base, calibration_sha256="e" * 64), "PROVENANCE"),
+                      (dict(base, not_run=[]), "MALFORMED"),
+                      (dict(base, status="failed"), "MALFORMED"),
+                      (dict(base, completed=[[0, 0, 1000]]), "MALFORMED"),
+                      (dict(base, numeric_spec="x"), "MALFORMED"),
+                      (dict(base, status="bogus"), "MALFORMED"),
+                      (dict(base, status="failed", failed={"shard": 5}), "MALFORMED"),
+                      (dict(base, status="failed", failed={"shard": [0, 1, "x", 2]}), "MALFORMED"),
+                      (dict(base, status="failed", failed=[0, 1, 1000, 2000]), "MALFORMED"),
+                      (dict(base, status="completed"), "MALFORMED")):          # not_run non-empty
+        with pytest.raises(g2b.MergeError) as e:
+            g2b.validate_manifest(bad, cal)
+        assert e.value.code == code
+
+
+def test_sample_integrity_with_gap_overlap_and_not_run_is_fully_reported(cal):           # 9
+    sh = _shards_without(cal, 0, 0, 1000)
+    sh = [x for x in sh if (x["s"], x["g"], x["r_from"]) != (3, 4, 2000)]        # gap
+    sh.append(fake_shard(cal, 5, 5, 1500, 2500))                                  # overlap
+    sh = [x for x in sh if (x["s"], x["g"]) != (6, 6)]                            # missing cell
+    man = {"kind": g2b.JOB_MANIFEST_KIND, "schema": g2b.SCHEMA, "numeric_spec": g2b.NUMERIC_SPEC,
+           "calibration_sha256": cal["calibration_sha256"], "assigned": [[0, 0, 1000, 2000],
+           [3, 4, 2000, 3000]], "completed": [], "status": "failed", "not_run": [[3, 4, 2000, 3000]],
+           "failed": {"shard": [0, 0, 1000, 2000], "r": 1500}}
+    e = _merge_code(sh + [fail_rec(cal)], cal, manifests=[man])
+    assert e.code == "SAMPLE_INTEGRITY"
+    d = e.diagnostics
+    assert [3, 4, 2000, 3000] in d["gaps"] and [5, 5, 1500] in d["overlaps"]
+    assert [6, 6] in d["missing_cells"] and (3, 4, 2000, 3000) in d["not_run"]
+    assert len(d["integrity_failures"]) == 1
+
+
+def test_partition_problems_without_integrity_failure_keep_their_codes(cal):
+    sh = [x for x in all_shards(cal) if (x["s"], x["g"], x["r_from"]) != (3, 4, 2000)]
+    e = _merge_code(sh, cal)
+    assert e.code == "MISSING_SHARD" and e.diagnostics["gaps"] == [[3, 4, 2000, 3000]]
+
+
+def test_cli_merge_with_integrity_failure_writes_only_diagnostics(cal, tmp_path):
+    mod, cp = _cli(), tmp_path / "cal.json"
+    cp.write_text(json.dumps(cal))
+    d = tmp_path / "in"
+    d.mkdir()
+    for x in _shards_without(cal, 0, 0, 1000) + [fail_rec(cal)]:
+        (d / f"shard_s{x['s']:02d}_g{x['g']:02d}_r{x['r_from']}.json").write_text(json.dumps(x))
+    out, diag = tmp_path / "merged.json", tmp_path / "diag" / "d.json"
+    assert mod.main(["s1-merge", "--cal", str(cp), "--in-dir", str(d), "--out", str(out),
+                     "--diagnostics-out", str(diag)]) == 3
+    assert not out.exists()                                  # no merged result, so no selection
+    rep = json.loads(diag.read_text())
+    assert rep["code"] == "SAMPLE_INTEGRITY" and "merged_sha256" not in rep and "cells" not in rep
+
+
+def _rechecksum(m):
+    body = {x: m[x] for x in m if x != "merged_sha256"}
+    m["merged_sha256"] = g2b.sha256_of(body)
+    return m
+
+
+@pytest.mark.parametrize("mutate", [                                                    # 10
+    lambda m: m.pop("numeric_spec"),
+    lambda m: m.update(numeric_spec="gateb-numeric-integrity-v0"),
+])
+def test_verify_merged_requires_numeric_spec(cal, shards, mutate):
+    m = copy.deepcopy(merge(shards, cal))
+    mutate(m)
+    with pytest.raises(g2b.MergeError) as e:
+        g2b.verify_merged(_rechecksum(m), cal)
+    assert e.value.code == "PROVENANCE"
+
+
+@pytest.mark.parametrize("mutate", [                                                    # 11
+    lambda m: m.update(provenance=None),
+    lambda m: m.update(provenance={"git_sha": "a" * 40}),
+    lambda m: m["provenance"].update(run_id=1001),
+    lambda m: m["provenance"].update(run_attempt="1"),
+    lambda m: m.update(provenance_calibration=None),
+    lambda m: m["provenance_calibration"].update(run_id="7"),       # names another calibration run
+])
+def test_verify_merged_rejects_malformed_provenance(cal, shards, mutate):
+    m = copy.deepcopy(merge(shards, cal))
+    mutate(m)
+    with pytest.raises(g2b.MergeError) as e:
+        g2b.verify_merged(_rechecksum(m), cal)
+    assert e.value.code == "PROVENANCE"
+
+
+def test_cross_stage_provenance_policy(cal):                                            # 12
+    def stage1(**pv):
+        sh = all_shards(cal)
+        for x in sh:
+            x["provenance"] = dict(PV0, **pv)
+        return merge(sh, cal)
+    # another commit / run for stage 1 is expected (calibration file committed in between)
+    m = stage1(git_sha="b" * 40, run_id="2002", workflow_sha="b" * 40)
+    assert g2b.select(m, cal)["procedure"] == "C_MAXT"
+    assert g2b.report(m, cal)["provenance_cross_stage"] == {"same_commit": False, "complete": True}
+    # different CLI or workflow file: different code -> blocked everywhere
+    for key in g2b.CROSS_STAGE_EQUAL:
+        m = stage1(**{key: "9" * 64})
+        for fn in (g2b.select, g2b.report, g2b.verify_merged):
+            with pytest.raises(g2b.MergeError) as e:
+                fn(m, cal)
+            assert e.value.code == "PROVENANCE"
+    # null on one side only is a mismatch, never "verified"
+    m = stage1(cli_sha256=None)
+    with pytest.raises(g2b.MergeError):
+        g2b.verify_merged(m, cal)
+    # complete code identity but missing Actions provenance: report allowed, selection not
+    m = stage1(git_sha=None)
+    assert g2b.report(m, cal)["provenance_cross_stage"]["complete"] is False
+    with pytest.raises(g2b.MergeError) as e:
+        g2b.select(m, cal)
+    assert e.value.code == "PROVENANCE"
+
+
+def test_real_pilot_first_location_passes_validation(monkeypatch):
+    """The first-location object produced by the real code is accepted by the merge checks."""
+    assert M.integrity_counts(*_market_and_samples()) == ({t: 0 for t in M.INTEGRITY_TYPES}, None)
+    monkeypatch.setattr(M.sim, "prices", _poisoned_prices())
+    found = {}
+    M.pilot_d(2, 1, 1, sim.NULL_PARAMS, size=3, integrity=found)
+    first = dict(found["first"], phase="grid")
+    counts = {t: found.get(t, 0) for t in M.INTEGRITY_TYPES}
+    g2b._check_first(first, counts, 2, context="calibration")
+
+
+def test_inner_gap_is_reported(cal):
+    sh = [x for x in all_shards(cal) if (x["s"], x["g"], x["r_from"]) != (3, 4, 1000)]
+    e = _merge_code(sh, cal)                                    # second half present, first missing
+    assert e.code == "MISSING_SHARD" and e.diagnostics["gaps"] == [[3, 4, 1000, 2000]]
+    sh = [x for x in sh if (x["s"], x["g"], x["r_from"]) != (0, 0, 1000)]
+    e = _merge_code(sh + [fail_rec(cal, s=0, g=0)], cal)
+    assert e.code == "SAMPLE_INTEGRITY" and [3, 4, 1000, 2000] in e.diagnostics["gaps"]
+
+
+def test_cli_calibration_merge_then_stage1_plan(tmp_path, capsys):
+    """cal-merge on 228 record files -> calibration file usable by s1-plan; a missing
+    record makes cal-merge fail closed without writing the calibration file."""
+    mod = _cli()
+    d = tmp_path / "in"
+    d.mkdir()
+    for r in cal_records(excluded=[(8, 0)]):
+        (d / f"cal_s{r['s']:02d}_g{r['g']:02d}.json").write_text(json.dumps(r))
+        (d / f"rt_s{r['s']:02d}_g{r['g']:02d}.json").write_text(json.dumps(
+            {"s": r["s"], "g": r["g"], "sid": r["sid"], "seconds": 1.0, "grid_s": 0.0,
+             "grid_points": 0, "max_rss_kb_so_far": 1000}))
+    out, rt = tmp_path / "cal.json", tmp_path / "rt.json"
+    assert mod.main(["cal-merge", "--in-dir", str(d), "--out", str(out), "--runtime-out", str(rt)]) == 0
+    cal = json.loads(out.read_text())
+    g2b.verify_calibration(cal)
+    assert cal["K_size"] == 227 and json.loads(rt.read_text())["tasks"] == 228
+    capsys.readouterr()
+    assert mod.main(["s1-plan", "--cal", str(out)]) == 0
+    assert json.loads(capsys.readouterr().out)["n_jobs"] == 114
+    (d / "cal_s08_g00.json").unlink()
+    out2 = tmp_path / "cal2.json"
+    assert mod.main(["cal-merge", "--in-dir", str(d), "--out", str(out2),
+                     "--runtime-out", str(tmp_path / "rt2.json")]) == 3
+    assert not out2.exists()
