@@ -61,8 +61,12 @@ def seed_sequence(area: int, v: int, s: int, g: int, r: int, u: int) -> np.rando
     return np.random.SeedSequence(C.SIM_SEED, spawn_key=(area, v, s, g, r, u))
 
 
+BIT_GENERATOR = np.random.PCG64      # the only numpy bit generator on the v6.9 path (data);
+                                     # bootstrap indices use splitmix64 (sim.block_starts_np)
+
+
 def data_rng(area, v, s, g, r) -> np.random.Generator:
-    return np.random.Generator(np.random.PCG64(seed_sequence(area, v, s, g, r, U_DATA)))
+    return np.random.Generator(BIT_GENERATOR(seed_sequence(area, v, s, g, r, U_DATA)))
 
 
 def boot_seed(area, v, s, g, r) -> int:
@@ -262,8 +266,13 @@ class Cell:
 
 def run_cell(s: int, g: int, params, rs: Sequence[int], *, area: int, v: int = 0,
              procedures=PROCEDURE_ORDER, b_inner=C.SIM_INNER_REPS,
-             block_len=C.BLOCK_LENGTH, kappa=sim.KAPPA):
-    """Returns ({procedure: Cell}, used tuples, bootstrap seeds)."""
+             block_len=C.BLOCK_LENGTH, kappa=sim.KAPPA, trace: list | None = None):
+    """Returns ({procedure: Cell}, used tuples, bootstrap seeds).
+
+    trace: if a list is given, one entry per replicate is appended:
+    (r, {procedure: (md_error, branch, status, decisions B1..B3)}) for
+    reproducibility checks (§5.2-4).
+    """
     sc = sim.ALL_SCENARIOS[s]
     cells = {p: Cell(s, g, p) for p in procedures}
     used, seeds = [], []
@@ -272,6 +281,7 @@ def run_cell(s: int, g: int, params, rs: Sequence[int], *, area: int, v: int = 0
                             b_inner=b_inner, block_len=block_len, kappa=kappa)
         used.append((area, v, s, g, r))
         seeds.append(out["seed"])
+        row = {}
         for p in procedures:
             o, c = out["procedures"][p], cells[p]
             e = errors(sc, o)
@@ -286,6 +296,10 @@ def run_cell(s: int, g: int, params, rs: Sequence[int], *, area: int, v: int = 0
             if o["branch"]:
                 c.branch_n += 1
                 c.branch_md += e["md_error"]
+            row[p] = (bool(e["md_error"]), bool(o["branch"]), o["status"],
+                      tuple(o["results"][q]["decision"] for q in C.QUESTIONS))
+        if trace is not None:
+            trace.append((r, row))
     return cells, used, seeds
 
 
@@ -312,19 +326,24 @@ def select_stage1(cells: dict, k: Sequence[tuple]) -> str:
 
 
 def selection_record(procedure: str, pkg_dir: str, k: Sequence[tuple], calib_sha: str,
-                     stage1_sha: str) -> dict:
+                     stage1_sha: str, orchestrator_sha: str | None = None,
+                     stage1_cells_sha: str | None = None) -> dict:
     rec = {"procedure": procedure, "stat_modules": list(V.STAT_MODULES),
            "stat_modules_sha256": V.stat_modules_sha256(pkg_dir),
            "k_sha256": k_sha256(k), "calibration_sha256": calib_sha,
            "stage1_results_sha256": stage1_sha, "tuple_rule": TUPLE_RULE,
            "prereg": C.PREREG_VERSION}
+    if orchestrator_sha is not None:
+        rec["orchestrator_sha256"] = orchestrator_sha
+    if stage1_cells_sha is not None:
+        rec["stage1_cells_sha256"] = stage1_cells_sha
     rec["record_sha256"] = hashlib.sha256(
         json.dumps({x: rec[x] for x in sorted(rec)}, sort_keys=True).encode()).hexdigest()
     return rec
 
 
 def stage2_preflight(rec: dict, pkg_dir: str, k: Sequence[tuple],
-                     previously_used: Sequence[tuple]) -> None:
+                     previously_used: Sequence[tuple], orchestrator_sha: str | None = None) -> None:
     body = {x: rec[x] for x in rec if x != "record_sha256"}
     if hashlib.sha256(json.dumps({x: body[x] for x in sorted(body)}, sort_keys=True)
                       .encode()).hexdigest() != rec.get("record_sha256"):
@@ -335,6 +354,8 @@ def stage2_preflight(rec: dict, pkg_dir: str, k: Sequence[tuple],
         raise S.InvariantViolation("statistical modules changed since stage 1")
     if rec["k_sha256"] != k_sha256(k):
         raise S.InvariantViolation("K changed since stage 1")
+    if "orchestrator_sha256" in rec and rec["orchestrator_sha256"] != orchestrator_sha:
+        raise S.InvariantViolation("orchestrator changed since stage 1")
     if any(t[0] == AREA_STAGE2 for t in previously_used):
         raise S.InvariantViolation("area 3 tuples were used before stage 2")
 
@@ -446,6 +467,31 @@ def _getp(p, name):
     return {"mu_b": p.mu_b, "mu_s": p.mu_s, "log_lam_s": math.log(p.lam_s)}[name]
 
 
+NUMERICAL_FAILURE = "NUMERICAL_FAILURE"
+"""Not an exclusion category. A calibration result that the registered procedure could
+not settle because of non-finite numbers (v6.9 implementation note N1-N5). Any such
+cell stops the calibration merge (fail closed); it never enters or leaves K by itself.
+
+N1 Newton: each of the following terminates Newton at the current point and is counted
+   under its own name <phase>_<event> (phase = newton | restart):
+   residual_nonfinite (current residual), jacobian_nonfinite (a finite-difference column),
+   lstsq_error (LinAlgError in least squares), step_nonfinite (non-finite step).
+N2 Newton line search: candidates with non-finite residuals are skipped; if the search
+   ends without improvement after skipping one, it is counted as linesearch_nonfinite.
+N3 Grid: a point with a non-finite objective is never selected and is counted.
+N4 Grid with no finite point -> NUMERICAL_FAILURE.
+N5 Final classification: a non-finite final residual or exact-null value ->
+   NUMERICAL_FAILURE; a solution within tolerance -> FEASIBLE / MOMENT_VIOLATION as
+   registered (numerical events recorded only); no solution and any numerical event in
+   the grid or restart phase -> NUMERICAL_FAILURE; otherwise GRID_INFEASIBLE.
+   Events in the first Newton are recorded but do not decide the class: the registered
+   grid fallback is the procedure that resolves a failed first Newton.
+"""
+NEWTON_MAX_ITER = 12                 # §7.2-2 "최대 12회"
+NEWTON_EVENTS = ("residual_nonfinite", "jacobian_nonfinite", "lstsq_error", "step_nonfinite",
+                 "linesearch_nonfinite")
+
+
 @dataclass
 class Calib:
     sid: str
@@ -453,15 +499,24 @@ class Calib:
     params: sim.EffectParams
     residual_max: float
     exact_null_d: dict
-    classification: str           # FEASIBLE | GRID_INFEASIBLE | MOMENT_VIOLATION
+    classification: str           # FEASIBLE | GRID_INFEASIBLE | MOMENT_VIOLATION | NUMERICAL_FAILURE
     newton_iters: int
     restarted: bool
     chunks: tuple
+    numerical: dict = field(default_factory=dict)   # counts of numerical events by phase
 
 
 def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
               grid_windows: int = 200_000, size: int = 100, kappa: float = sim.KAPPA,
-              max_iter: int = 12) -> Calib:
+              max_iter: int | None = None, timing: dict | None = None) -> Calib:
+    """timing: if a dict is given, wall seconds per phase are written into it
+    (newton_s, grid_s, restart_s, grid_points, grid_nonfinite, pilot_calls). Results do not
+    depend on it. Numerical events are part of the result (Calib.numerical)."""
+    import time
+    max_iter = NEWTON_MAX_ITER if max_iter is None else max_iter
+    tm = timing if timing is not None else {}
+    tm.update({"newton_s": 0.0, "grid_s": 0.0, "restart_s": 0.0, "grid_points": 0,
+               "grid_nonfinite": 0, "pilot_calls": 0})
     sc = sim.ALL_SCENARIOS[sim.scenario_index(sid)]
     e, nx, nc, free = question_sets(sc.targets)
     tgt = dict(zip(C.QUESTIONS, sc.targets))
@@ -470,41 +525,76 @@ def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
     nn = chunk_count(g, 0, newton_windows, size)
 
     def resid(p, v, n):
+        tm["pilot_calls"] += 1
         dd = pilot_d(g, v, n, p, size, kappa)
         return np.array([dd[q] - tgt[q] for q in rows]), dd
 
-    def newton(p0):
+    num = {f"{ph}_{ev}": 0 for ph in ("newton", "restart") for ev in NEWTON_EVENTS}
+    num["grid_nonfinite"] = 0
+
+    def newton(p0, phase):
+        """Registered Newton (§7.2-2). Numerical rule (v6.9 implementation note N1/N2):
+        a non-finite finite-difference column, a failed or non-finite least-squares
+        step, or a line search that ends without improvement after at least one
+        non-finite candidate terminates Newton deterministically at the current
+        point and is counted in `num` under the phase."""
         p = p0
         r, dd = resid(p, 0, nn)
         it = 0
-        while free and np.max(np.abs(r)) > sim.CALIB_TOLERANCE and it < max_iter:
+        while free and not (np.max(np.abs(r)) <= sim.CALIB_TOLERANCE) and it < max_iter:
+            if not np.all(np.isfinite(r)):
+                num[f"{phase}_residual_nonfinite"] += 1          # cannot linearise here
+                break
             it += 1
             jac = np.zeros((len(rows), len(free)))
             for j, name in enumerate(free):
                 h = 0.05 if name == "log_lam_s" else 1e-3
                 r2, _ = resid(_set(p, name, _getp(p, name) + h), 0, nn)
                 jac[:, j] = (r2 - r) / h
-            step, *_ = np.linalg.lstsq(jac, -r, rcond=None)
+            if not np.all(np.isfinite(jac)):
+                num[f"{phase}_jacobian_nonfinite"] += 1
+                break
+            try:
+                step, *_ = np.linalg.lstsq(jac, -r, rcond=None)
+            except np.linalg.LinAlgError:
+                num[f"{phase}_lstsq_error"] += 1
+                break
+            if not np.all(np.isfinite(step)):
+                num[f"{phase}_step_nonfinite"] += 1
+                break
+            saw_nonfinite = False
             for k in range(6):
                 damp = 0.5 ** k
                 cand = p
                 for j, name in enumerate(free):
                     cand = _set(cand, name, _getp(p, name) + damp * float(step[j]))
                 rn, dn = resid(cand, 0, nn)
+                if not np.all(np.isfinite(rn)):
+                    saw_nonfinite = True
+                    continue
                 if np.max(np.abs(rn)) < np.max(np.abs(r)):
                     p, r, dd = cand, rn, dn
                     break
             else:
+                if saw_nonfinite:
+                    num[f"{phase}_linesearch_nonfinite"] += 1
                 break
         return p, r, dd, it
 
+    def finite_map(d):
+        return all(math.isfinite(float(d[q])) for q in nx)
+
     if not rows:                                   # S0 / R: nothing to calibrate
         dd = pilot_d(g, 0, nn, sim.NULL_PARAMS, size, kappa)
-        return Calib(sid, g, sim.NULL_PARAMS, 0.0, {q: dd[q] for q in nx}, "FEASIBLE", 0, False,
-                     (nn, 0))
-    p, r, dd, it = newton(sim.NULL_PARAMS)
+        cls = "FEASIBLE" if finite_map(dd) else NUMERICAL_FAILURE
+        return Calib(sid, g, sim.NULL_PARAMS, 0.0, {q: dd[q] for q in nx}, cls, 0, False,
+                     (nn, 0), dict(num))
+    t0 = time.perf_counter()
+    p, r, dd, it = newton(sim.NULL_PARAMS, "newton")
+    tm["newton_s"] = time.perf_counter() - t0
     restarted, ng = False, 0
-    if np.max(np.abs(r)) > sim.CALIB_TOLERANCE:
+    if not (np.max(np.abs(r)) <= sim.CALIB_TOLERANCE):         # NaN also falls back
+        t0 = time.perf_counter()
         ng = chunk_count(g, 1, grid_windows, size)
         gr = grids(sc.targets, rho)
         best, best_v = None, math.inf
@@ -514,18 +604,33 @@ def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
             for name, x in zip(free, combo):
                 cand = _set(cand, name, x)
             rv, _ = resid(cand, 1, ng)
+            tm["grid_points"] += 1
             m = float(np.max(np.abs(rv)))
+            if not math.isfinite(m):          # N3: never selectable, always counted
+                num["grid_nonfinite"] += 1
+                continue
             if m < best_v:
                 best, best_v = cand, m
-        p, r, dd, it2 = newton(best)
+        tm["grid_nonfinite"] = num["grid_nonfinite"]
+        tm["grid_s"] = time.perf_counter() - t0
+        if best is None:                      # N4: no finite grid point -> numerical failure
+            return Calib(sid, g, p, float(np.max(np.abs(r))), {q: dd[q] for q in nx},
+                         NUMERICAL_FAILURE, it, False, (nn, ng), dict(num))
+        t0 = time.perf_counter()
+        p, r, dd, it2 = newton(best, "restart")
+        tm["restart_s"] = time.perf_counter() - t0
         it += it2
         restarted = True
-    ok = float(np.max(np.abs(r))) <= sim.CALIB_TOLERANCE
-    if not ok:
-        cls = "GRID_INFEASIBLE"
-    elif not sim.moment_ok(p, rho, kappa):
-        cls = "MOMENT_VIOLATION"
+    res_max = float(np.max(np.abs(r)))
+    fallback_numerical = (num["grid_nonfinite"]
+                          + sum(num[f"restart_{ev}"] for ev in NEWTON_EVENTS)) > 0
+    if not math.isfinite(res_max) or not finite_map(dd):
+        cls = NUMERICAL_FAILURE
+    elif res_max <= sim.CALIB_TOLERANCE:
+        cls = "FEASIBLE" if sim.moment_ok(p, rho, kappa) else "MOMENT_VIOLATION"
+    elif fallback_numerical:                  # N5: infeasibility may be numerical
+        cls = NUMERICAL_FAILURE
     else:
-        cls = "FEASIBLE"
-    return Calib(sid, g, p, float(np.max(np.abs(r))), {q: dd[q] for q in nx}, cls, it,
-                 restarted, (nn, ng))
+        cls = "GRID_INFEASIBLE"
+    return Calib(sid, g, p, res_max, {q: dd[q] for q in nx}, cls, it, restarted, (nn, ng),
+                 dict(num))
