@@ -131,13 +131,16 @@ def cmd_s1_run(a):
         _write(out / f"manifest_job{a.job:03d}.json", man)   # always written before exit
 
     for i, (s, g, r0, r1) in enumerate(assigned):
-        try:
+        stage = "run"
+        try:                       # computing AND writing the shard are both audited
             rec = g2b.run_shard(cal, s, g, r0, r1)
+            stage = "write"
+            _write(out / f"shard_s{s:02d}_g{g:02d}_r{r0}.json", rec)
         except BaseException as e:                            # record the state, then re-raise
             man["error"] = type(e).__name__
+            man["error_stage"] = stage
             finish("error", i)
             raise
-        _write(out / f"shard_s{s:02d}_g{g:02d}_r{r0}.json", rec)
         if rec["kind"] == g2b.SHARD_FAILURE_KIND:
             # explicit failure record is kept for the merge (SAMPLE_INTEGRITY); stop here
             man["failed"] = {"shard": [s, g, r0, r1], "r": rec["where"].get("r"),

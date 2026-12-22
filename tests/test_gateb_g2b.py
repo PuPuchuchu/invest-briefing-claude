@@ -7,6 +7,7 @@ no area-2 random numbers). One end-to-end test runs a real shard on the G2a tupl
 import copy
 import math
 import json
+import pathlib
 import random
 
 import pytest
@@ -114,7 +115,35 @@ def plan(cal, **kw):
     return g2b.plan_stage1(cal, expected_stat_sha=STAT, expected_orch_sha=ORCH, **kw)
 
 
+def auto_manifests(shards, cal, max_jobs=250):
+    """Job manifests as s1-run would write them for exactly these files: normal shards
+    round-robin over up to `max_jobs` completed jobs, each failure record in its own
+    failed job. Used so that tests of other merge rules see consistent manifests."""
+    norm = [x for x in shards if isinstance(x, dict) and x.get("kind") != g2b.SHARD_FAILURE_KIND]
+    fail = [x for x in shards if isinstance(x, dict) and x.get("kind") == g2b.SHARD_FAILURE_KIND]
+    k = min(len(norm), max_jobs)
+    groups = [(norm[j::k], None) for j in range(k)] + [([], f) for f in fail]
+    n = len(groups)
+    proto = (norm or fail or [{}])[0]
+    out = []
+    for j, (done, f) in enumerate(groups):
+        rng = lambda x: [x.get("s"), x.get("g"), x.get("r_from"), x.get("r_to")]   # noqa: E731
+        man = {"kind": g2b.JOB_MANIFEST_KIND, "schema": g2b.SCHEMA, "numeric_spec": g2b.NUMERIC_SPEC,
+               "job": j, "n_jobs": n, "shard_size": 1000,
+               "calibration_sha256": cal["calibration_sha256"],
+               "assigned": [rng(x) for x in done] + ([rng(f)] if f else []),
+               "completed": [rng(x) for x in done], "not_run": [],
+               "failed": {"shard": rng(f), "r": f["where"]["r"]} if f else None,
+               "status": "failed" if f else "completed",
+               "stat_modules_sha256": proto.get("stat_modules_sha256", STAT),
+               "orchestrator_sha256": proto.get("orchestrator_sha256", ORCH),
+               "env": dict(proto.get("env", ENV)), "provenance": dict(proto.get("provenance", PV0))}
+        out.append(man)
+    return out
+
+
 def merge(shards, cal, **kw):
+    kw.setdefault("manifests", auto_manifests(list(shards), cal))
     return g2b.merge_stage1(shards, cal, expected_stat_sha=STAT, expected_orch_sha=ORCH, **kw)
 
 
@@ -914,7 +943,9 @@ def _foreign_code_run(stat, orch):
             x = fake_shard(cal, s, g, a, a + 1000)
             x["stat_modules_sha256"], x["orchestrator_sha256"] = stat, orch
             sh.append(x)
-    return cal, g2b.merge_stage1(sh, cal, expected_stat_sha=stat, expected_orch_sha=orch)
+    mans = auto_manifests(sh, cal)
+    return cal, g2b.merge_stage1(sh, cal, expected_stat_sha=stat, expected_orch_sha=orch,
+                                 manifests=mans)
 
 
 @pytest.mark.parametrize("which", ["orch", "stat"])
@@ -1523,7 +1554,8 @@ def test_manifest_validation(cal):
     base = {"kind": g2b.JOB_MANIFEST_KIND, "schema": g2b.SCHEMA, "numeric_spec": g2b.NUMERIC_SPEC,
             "calibration_sha256": cal["calibration_sha256"], "assigned": [[0, 0, 1000, 2000],
             [0, 1, 1000, 2000]], "completed": [[0, 0, 1000, 2000]], "failed": None,
-            "not_run": [[0, 1, 1000, 2000]], "status": "error"}
+            "not_run": [[0, 1, 1000, 2000]], "status": "error", "job": 0, "n_jobs": 1,
+            "shard_size": 1000, "env": dict(ENV), "provenance": dict(PV0)}
     g2b.validate_manifest(base, cal)
     for bad, code in ((dict(base, calibration_sha256="e" * 64), "PROVENANCE"),
                       (dict(base, not_run=[]), "MALFORMED"),
@@ -1548,7 +1580,9 @@ def test_sample_integrity_with_gap_overlap_and_not_run_is_fully_reported(cal):  
     man = {"kind": g2b.JOB_MANIFEST_KIND, "schema": g2b.SCHEMA, "numeric_spec": g2b.NUMERIC_SPEC,
            "calibration_sha256": cal["calibration_sha256"], "assigned": [[0, 0, 1000, 2000],
            [3, 4, 2000, 3000]], "completed": [], "status": "failed", "not_run": [[3, 4, 2000, 3000]],
-           "failed": {"shard": [0, 0, 1000, 2000], "r": 1500}}
+           "failed": {"shard": [0, 0, 1000, 2000], "r": 1500}, "job": 0, "n_jobs": 1,
+           "shard_size": 1000, "env": dict(ENV), "provenance": dict(PV0),
+           "stat_modules_sha256": STAT, "orchestrator_sha256": ORCH}
     e = _merge_code(sh + [fail_rec(cal)], cal, manifests=[man])
     assert e.code == "SAMPLE_INTEGRITY"
     d = e.diagnostics
@@ -1685,3 +1719,156 @@ def test_cli_calibration_merge_then_stage1_plan(tmp_path, capsys):
     assert mod.main(["cal-merge", "--in-dir", str(d), "--out", str(out2),
                      "--runtime-out", str(tmp_path / "rt2.json")]) == 3
     assert not out2.exists()
+
+
+# ---------------------------------------------------------------------------
+# R3.3: manifests must account for every file (merge), and shard writing is audited
+
+def _mans(cal, sh=None):
+    sh = all_shards(cal) if sh is None else sh
+    return sh, auto_manifests(sh, cal)
+
+
+def test_merge_requires_manifests(cal):
+    sh, _m = _mans(cal)
+    e = _merge_code(sh, cal, manifests=[])
+    assert e.code == "MISSING_MANIFEST"
+
+
+def test_missing_duplicate_and_inconsistent_job_manifests(cal):
+    sh, m = _mans(cal)
+    assert _merge_code(sh, cal, manifests=m[:-1]).code == "MISSING_MANIFEST"
+    assert _merge_code(sh, cal, manifests=m + [copy.deepcopy(m[3])]).code == "DUPLICATE"
+    m2 = copy.deepcopy(m)
+    m2[0]["n_jobs"] = len(m) + 1
+    assert _merge_code(sh, cal, manifests=m2).code == "MANIFEST_MISMATCH"
+
+
+def test_unfinished_job_blocks_even_when_all_files_exist(cal):
+    sh, m = _mans(cal)
+    m = copy.deepcopy(m)
+    m[5].update(status="error", error="OSError", error_stage="write",
+                not_run=m[5]["completed"], completed=[])
+    e = _merge_code(sh, cal, manifests=m)
+    assert e.code == "JOB_INCOMPLETE"
+    assert any(f[0] == "MANIFEST_MISMATCH" for f in e.diagnostics["manifest_findings"])
+
+
+def test_file_not_listed_in_any_manifest_blocks(cal):
+    sh, m = _mans(cal)
+    m = copy.deepcopy(m)
+    gone = m[7]["completed"].pop()
+    m[7]["assigned"].remove(gone)                      # the file exists but no job ran it
+    e = _merge_code(sh, cal, manifests=m)
+    assert e.code == "MANIFEST_MISMATCH" and str(tuple(gone)) in str(e)
+
+
+def test_shard_assigned_to_two_jobs_blocks(cal):
+    sh, m = _mans(cal)
+    m = copy.deepcopy(m)
+    m[1]["assigned"].append(m[2]["assigned"][0])
+    m[1]["not_run"].append(m[2]["assigned"][0])
+    m[1].update(status="error")
+    e = _merge_code(sh, cal, manifests=m)
+    assert e.code in ("JOB_INCOMPLETE", "DUPLICATE")
+    assert any(f[0] == "DUPLICATE" for f in e.diagnostics["manifest_findings"])
+
+
+def test_failed_manifest_without_failure_record_blocks(cal):
+    sh, m = _mans(cal)
+    m = copy.deepcopy(m)
+    x = m[4]["completed"].pop(0)
+    m[4].update(status="failed", failed={"shard": x, "r": x[2]})
+    m[4]["not_run"] = []
+    e = _merge_code(sh, cal, manifests=m)
+    assert e.code == "JOB_INCOMPLETE"
+    codes = [f[0] for f in e.diagnostics["manifest_findings"]]
+    assert codes.count("MANIFEST_MISMATCH") == 2      # file not completed; failed without record
+
+
+@pytest.mark.parametrize("mutate,code", [
+    (lambda m: m.update(stat_modules_sha256="f" * 64), "PROVENANCE"),
+    (lambda m: m.update(orchestrator_sha256="f" * 64), "PROVENANCE"),
+    (lambda m: m.update(calibration_sha256="e" * 64), "PROVENANCE"),
+    (lambda m: m.update(provenance=dict(PV0, run_id="777")), "PROVENANCE"),
+    (lambda m: m.update(env={"numpy": "2.2.6"}), "PROVENANCE"),
+    (lambda m: m.update(job=999), "MALFORMED"),
+    (lambda m: m.update(shard_size=0), "MALFORMED"),
+])
+def test_foreign_or_malformed_manifest_blocks(cal, mutate, code):
+    sh, m = _mans(cal)
+    m = copy.deepcopy(m)
+    mutate(m[6])
+    assert _merge_code(sh, cal, manifests=m).code == code
+
+
+def test_integrity_failure_diagnostics_include_manifest_findings(cal):
+    sh = _shards_without(cal, 0, 0, 1000) + [fail_rec(cal)]
+    m = auto_manifests(sh, cal)[:-1]                   # the failed job's manifest is missing
+    e = _merge_code(sh, cal, manifests=m)
+    assert e.code == "SAMPLE_INTEGRITY"
+    assert any(f[0] == "MISSING_MANIFEST" for f in e.diagnostics["manifest_findings"])
+
+
+def test_cli_merge_without_manifests_fails_closed(cal, tmp_path):
+    mod, cp = _cli(), tmp_path / "cal.json"
+    cp.write_text(json.dumps(cal))
+    d = tmp_path / "in"
+    d.mkdir()
+    for x in all_shards(cal):
+        (d / f"shard_s{x['s']:02d}_g{x['g']:02d}_r{x['r_from']}.json").write_text(json.dumps(x))
+    out, diag = tmp_path / "merged.json", tmp_path / "d.json"
+    assert mod.main(["s1-merge", "--cal", str(cp), "--in-dir", str(d), "--out", str(out),
+                     "--diagnostics-out", str(diag)]) == 3
+    assert not out.exists() and json.loads(diag.read_text())["code"] == "MISSING_MANIFEST"
+    for i, man in enumerate(auto_manifests(all_shards(cal), cal)):
+        (d / f"manifest_job{i:03d}.json").write_text(json.dumps(man))
+    assert mod.main(["s1-merge", "--cal", str(cp), "--in-dir", str(d), "--out", str(out)]) == 0
+    assert out.exists()
+
+
+def test_shard_write_failure_leaves_error_manifest(monkeypatch, tmp_path):
+    mod, cp = _cli(), tmp_path / "cal.json"
+    cal = _small_k_cal()
+    cp.write_text(json.dumps(cal))
+    monkeypatch.setattr(mod.g2b, "run_shard",
+                        lambda c, s, g, r0, r1: {"kind": g2b.SHARD_KIND, "s": s, "g": g})
+    real_write, n = mod._write, {"shard": 0}
+
+    def flaky_write(path, obj):
+        if pathlib.Path(path).name.startswith("shard_"):
+            n["shard"] += 1
+            if n["shard"] == 2:
+                raise OSError("disk full")
+        return real_write(path, obj)
+    monkeypatch.setattr(mod, "_write", flaky_write)
+    out = tmp_path / "o"
+    with pytest.raises(OSError):
+        mod.main(["s1-run", "--cal", str(cp), "--job", "0", "--n-jobs", "2",
+                  "--out-dir", str(out), "--confirm", "STAGE1"])
+    man = json.loads((out / "manifest_job000.json").read_text())
+    assert man["status"] == "error" and man["error"] == "OSError" and man["error_stage"] == "write"
+    assert len(man["completed"]) == 1 and man["not_run"] == man["assigned"][1:]
+    assert len(list(out.glob("shard_*.json"))) == 1     # the failed write left no file
+    g2b.validate_manifest(man, cal)
+
+
+def test_shard_run_failure_is_labelled_run(monkeypatch, tmp_path):
+    mod, cp = _cli(), tmp_path / "cal.json"
+    cp.write_text(json.dumps(_small_k_cal()))
+    def boom(*a):
+        raise RuntimeError("x")
+    monkeypatch.setattr(mod.g2b, "run_shard", boom)
+    with pytest.raises(RuntimeError):
+        mod.main(["s1-run", "--cal", str(cp), "--job", "0", "--n-jobs", "2",
+                  "--out-dir", str(tmp_path / "o"), "--confirm", "STAGE1"])
+    man = json.loads((tmp_path / "o" / "manifest_job000.json").read_text())
+    assert man["error_stage"] == "run" and man["completed"] == []
+
+
+def test_two_manifests_claiming_the_same_job_index(cal):
+    sh, m = _mans(cal)
+    m = copy.deepcopy(m)
+    m[3]["job"] = m[4]["job"]                          # distinct shards, same job index
+    e = _merge_code(sh, cal, manifests=m)
+    assert e.code == "DUPLICATE" and e.diagnostics["manifest_findings"][0][1] == "two manifests for one job"

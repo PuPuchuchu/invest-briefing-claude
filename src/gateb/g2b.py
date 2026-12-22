@@ -655,12 +655,22 @@ def validate_failure_record(rec: dict, cal: dict, *, area: int, v: int, r_range:
     _check_provenance(rec.get("provenance"))
 
 
-def validate_manifest(man: dict, cal: dict) -> None:
+def validate_manifest(man: dict, cal: dict, *, expected_stat_sha: str | None = None,
+                      expected_orch_sha: str | None = None) -> None:
+    """Structure of one job manifest. Whether the set of manifests matches the shard
+    files is checked by `manifest_findings` (merge)."""
     _need(isinstance(man, dict) and man.get("kind") == JOB_MANIFEST_KIND
           and man.get("schema") == SCHEMA and man.get("numeric_spec") == NUMERIC_SPEC,
           "MALFORMED", "manifest kind")
     _need(man.get("calibration_sha256") == cal["calibration_sha256"], "PROVENANCE",
           "manifest calibration sha")
+    if expected_stat_sha is not None:
+        _need(man.get("stat_modules_sha256") == expected_stat_sha
+              and man.get("orchestrator_sha256") == expected_orch_sha, "PROVENANCE",
+              "manifest code sha")
+    j, n, sz = man.get("job"), man.get("n_jobs"), man.get("shard_size")
+    _need(_is_int(n) and 1 <= n <= MAX_MATRIX_JOBS and _is_int(j) and 0 <= j < n
+          and _is_int(sz) and sz >= 1, "MALFORMED", "manifest job / n_jobs / shard_size")
     lists = [man.get(k) for k in ("assigned", "completed", "not_run")]
     _need(all(isinstance(x, list) and all(isinstance(t, list) and len(t) == 4
                                           and all(_is_int(y) for y in t) for t in x)
@@ -676,6 +686,52 @@ def validate_manifest(man: dict, cal: dict) -> None:
     _need(sorted(done + fl + not_run) == sorted(assigned), "MALFORMED", "manifest partition")
     _need((status == "failed") == bool(fl) and (status != "completed" or not not_run),
           "MALFORMED", "manifest status vs lists")
+    _check_env(man.get("env"))
+    _check_provenance(man.get("provenance"))
+
+
+def manifest_findings(manifests: list, shard_ranges: list, failure_ranges: list,
+                      stage_pv: dict | None) -> list:
+    """Correspondence between the job manifests and the files that reached the merge.
+    Returns a list of [code, detail]; empty means the manifests account exactly for
+    every shard and failure record and every job finished."""
+    out = []
+    if not manifests:
+        return [["MISSING_MANIFEST", "no job manifest"]]
+    ns = {m["n_jobs"] for m in manifests}
+    if len(ns) != 1:
+        out.append(["MANIFEST_MISMATCH", f"different n_jobs {sorted(ns)}"])
+    jobs = [m["job"] for m in manifests]
+    if len(jobs) != len(set(jobs)):
+        out.append(["DUPLICATE", "two manifests for one job"])
+    if len(ns) == 1:
+        missing = sorted(set(range(ns.pop())) - set(jobs))
+        if missing:
+            out.append(["MISSING_MANIFEST", f"jobs without manifest {missing[:5]}"])
+    unfinished = sorted(m["job"] for m in manifests if m["status"] != "completed")
+    if unfinished:
+        out.append(["JOB_INCOMPLETE", f"jobs not completed {unfinished[:5]}"])
+    assigned = [tuple(t) for m in manifests for t in m["assigned"]]
+    if len(assigned) != len(set(assigned)):
+        out.append(["DUPLICATE", "a shard is assigned to two jobs"])
+    done = {tuple(t) for m in manifests for t in m["completed"]}
+    failed = {tuple(m["failed"]["shard"]) for m in manifests if m["failed"]}
+    files, fails = set(map(tuple, shard_ranges)), set(map(tuple, failure_ranges))
+    if done != files:
+        out.append(["MANIFEST_MISMATCH",
+                    f"completed without file {sorted(done - files)[:3]}; "
+                    f"file not completed {sorted(files - done)[:3]}"])
+    if failed != fails:
+        out.append(["MANIFEST_MISMATCH", f"failed shards {sorted(failed)[:3]} vs failure "
+                                         f"records {sorted(fails)[:3]}"])
+    if set(assigned) != files | fails | {tuple(t) for m in manifests for t in m["not_run"]}:
+        out.append(["MANIFEST_MISMATCH", "assigned shards not accounted for"])
+    if stage_pv is not None:
+        for m in manifests:
+            if {k: m["provenance"][k] for k in PROVENANCE_STAGE_KEYS} != stage_pv:
+                out.append(["PROVENANCE", f"manifest of job {m['job']} from another run"])
+                break
+    return out
 
 
 def _partition_diagnostics(k: list, entries: list, r_range: tuple) -> dict:
@@ -709,7 +765,8 @@ def merge_stage1(shards: Iterable[dict], cal: dict, *, expected_stat_sha: str,
     shards = list(shards)
     manifests = list(manifests or [])
     for man in manifests:
-        validate_manifest(man, cal)
+        validate_manifest(man, cal, expected_stat_sha=expected_stat_sha,
+                          expected_orch_sha=expected_orch_sha)
     by_cell: dict = {}
     failures, entries = [], []
     shard_shas, envs, pvs = [], set(), set()
@@ -742,6 +799,9 @@ def merge_stage1(shards: Iterable[dict], cal: dict, *, expected_stat_sha: str,
     if envs:
         check_stage_env(cal["env"], json.loads(next(iter(envs))))
     stage_pv = _stage_provenance(pvs)
+    diag["manifest_findings"] = manifest_findings(
+        manifests, [e[:4] for e in entries if e[4] != SHARD_FAILURE_KIND],
+        [e[:4] for e in entries if e[4] == SHARD_FAILURE_KIND], stage_pv)
     if failures:      # fail closed; all partition findings are reported alongside
         tot = {t: sum(f["counts"][t] for f in failures) for t in M.INTEGRITY_TYPES}
         raise MergeError("SAMPLE_INTEGRITY", f"{len(failures)} shards; counts {tot}", diag)
@@ -750,6 +810,11 @@ def merge_stage1(shards: Iterable[dict], cal: dict, *, expected_stat_sha: str,
           f"{len(diag['missing_cells'])} cells, first {diag['missing_cells'][:3]}", diag)
     _need(not diag["overlaps"], "DUPLICATE", f"overlapping r, first {diag['overlaps'][:3]}", diag)
     _need(not diag["gaps"], "MISSING_SHARD", f"gaps, first {diag['gaps'][:3]}", diag)
+    # every shard file must be accounted for by a completed job manifest (and nothing
+    # else); a missing manifest, an unfinished job or a mismatch blocks the merge
+    if diag["manifest_findings"]:
+        code, detail = diag["manifest_findings"][0]
+        raise MergeError(code, detail, diag)
     lo, hi = r_range
     out_cells, all_seeds = [], []
     for s, g in k:
