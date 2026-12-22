@@ -134,6 +134,7 @@ def auto_manifests(shards, cal, max_jobs=250):
                "assigned": [rng(x) for x in done] + ([rng(f)] if f else []),
                "completed": [rng(x) for x in done], "not_run": [],
                "failed": {"shard": rng(f), "r": f["where"]["r"]} if f else None,
+               "error_shard": None, "error": None, "error_stage": None,
                "status": "failed" if f else "completed",
                "stat_modules_sha256": proto.get("stat_modules_sha256", STAT),
                "orchestrator_sha256": proto.get("orchestrator_sha256", ORCH),
@@ -1523,6 +1524,7 @@ def test_job_manifest_records_completed_failed_and_not_run(monkeypatch, tmp_path
     assert len(man["assigned"]) == 27 and len(man["completed"]) == 2 and len(man["not_run"]) == 24
     assert man["failed"]["shard"] == list(calls[2]) and man["failed"]["r"] == calls[2][2] + 7
     assert man["completed"] == [list(c) for c in calls[:2]] and man["not_run"] == man["assigned"][3:]
+    assert man["error_shard"] is None and man["error"] is None and man["error_stage"] is None
     for key in ("env", "provenance", "stat_modules_sha256", "orchestrator_sha256", "shard_size"):
         assert key in man
     g2b.validate_manifest(man, cal)
@@ -1539,6 +1541,8 @@ def test_job_manifest_on_success_and_on_error(monkeypatch, tmp_path):
                      "--out-dir", str(tmp_path / "a"), "--confirm", "STAGE1"]) == 0
     man = json.loads((tmp_path / "a" / "manifest_job001.json").read_text())
     assert man["status"] == "completed" and man["not_run"] == [] and man["failed"] is None
+    assert man["error_shard"] is None and man["error"] is None and man["error_stage"] is None
+    g2b.validate_manifest(man, cal)
     def boom(*a):
         raise MemoryError()
     monkeypatch.setattr(mod.g2b, "run_shard", boom)
@@ -1547,30 +1551,105 @@ def test_job_manifest_on_success_and_on_error(monkeypatch, tmp_path):
                   "--out-dir", str(tmp_path / "b"), "--confirm", "STAGE1"])
     man = json.loads((tmp_path / "b" / "manifest_job001.json").read_text())
     assert man["status"] == "error" and man["error"] == "MemoryError" and man["completed"] == []
-    assert man["not_run"] == man["assigned"]
+    assert man["error_shard"] == man["assigned"][0] and man["error_stage"] == "run"
+    assert man["not_run"] == man["assigned"][1:]                 # only never-attempted shards
+    g2b.validate_manifest(man, cal)
 
 
 def test_manifest_validation(cal):
+    A, B, C = [0, 0, 1000, 2000], [0, 1, 1000, 2000], [0, 2, 1000, 2000]
     base = {"kind": g2b.JOB_MANIFEST_KIND, "schema": g2b.SCHEMA, "numeric_spec": g2b.NUMERIC_SPEC,
-            "calibration_sha256": cal["calibration_sha256"], "assigned": [[0, 0, 1000, 2000],
-            [0, 1, 1000, 2000]], "completed": [[0, 0, 1000, 2000]], "failed": None,
-            "not_run": [[0, 1, 1000, 2000]], "status": "error", "job": 0, "n_jobs": 1,
+            "calibration_sha256": cal["calibration_sha256"], "assigned": [A, B, C],
+            "completed": [A], "failed": None, "error_shard": B, "error": "OSError",
+            "error_stage": "write", "not_run": [C], "status": "error", "job": 0, "n_jobs": 1,
             "shard_size": 1000, "env": dict(ENV), "provenance": dict(PV0)}
     g2b.validate_manifest(base, cal)
+    ok_failed = dict(base, status="failed", failed={"shard": B, "r": 1500}, error_shard=None,
+                     error=None, error_stage=None)
+    g2b.validate_manifest(ok_failed, cal)
+    ok_done = dict(ok_failed, status="completed", failed=None, completed=[A, B, C], not_run=[])
+    g2b.validate_manifest(ok_done, cal)
+    missing_key = dict(base)
+    del missing_key["error_shard"]
     for bad, code in ((dict(base, calibration_sha256="e" * 64), "PROVENANCE"),
-                      (dict(base, not_run=[]), "MALFORMED"),
+                      (dict(base, not_run=[]), "MALFORMED"),                    # C unaccounted
+                      (dict(base, not_run=[B, C]), "MALFORMED"),                # attempted shard in not_run
+                      (dict(base, error_shard=None), "MALFORMED"),              # error without shard
+                      (dict(base, error_shard=[0, 1, "x", 2]), "MALFORMED"),
+                      (dict(base, error_shard=5), "MALFORMED"),
+                      (dict(base, error_shard=C, not_run=[B]), "MALFORMED"),    # order broken
+                      (dict(base, error_shard=A), "MALFORMED"),                 # also completed
+                      (dict(base, error_stage="other"), "MALFORMED"),
+                      (dict(base, error=None), "MALFORMED"),
+                      (dict(base, error=""), "MALFORMED"),
+                      (missing_key, "MALFORMED"),
+                      (dict(base, assigned=[A, B, B], not_run=[B]), "MALFORMED"),   # assigned twice
+                      (dict(base, failed={"shard": B, "r": 1}), "MALFORMED"),   # failed and error
+                      (dict(ok_failed, error="OSError"), "MALFORMED"),          # stray error fields
+                      (dict(ok_done, error_stage="run"), "MALFORMED"),
+                      (dict(ok_done, error_shard=C), "MALFORMED"),
                       (dict(base, status="failed"), "MALFORMED"),
                       (dict(base, completed=[[0, 0, 1000]]), "MALFORMED"),
                       (dict(base, numeric_spec="x"), "MALFORMED"),
                       (dict(base, status="bogus"), "MALFORMED"),
-                      (dict(base, status="failed", failed={"shard": 5}), "MALFORMED"),
-                      (dict(base, status="failed", failed={"shard": [0, 1, "x", 2]}), "MALFORMED"),
-                      (dict(base, status="failed", failed=[0, 1, 1000, 2000]), "MALFORMED"),
-                      (dict(base, status="completed"), "MALFORMED")):          # not_run non-empty
+                      (dict(ok_failed, failed={"shard": 5}), "MALFORMED"),
+                      (dict(ok_failed, failed={"shard": [0, 1, "x", 2]}), "MALFORMED"),
+                      (dict(ok_failed, failed=[0, 1, 1000, 2000]), "MALFORMED"),
+                      (dict(ok_done, not_run=[C], completed=[A, B]), "MALFORMED")):   # completed + not_run
         with pytest.raises(g2b.MergeError) as e:
             g2b.validate_manifest(bad, cal)
         assert e.value.code == code
 
+
+def _error_job(cal, keep_file=False):
+    """A job that wrote some shards and then failed on the next one (error manifest as
+    s1-run writes it); the failed shard's file is absent unless keep_file."""
+    sh, m = _mans(cal)
+    m = copy.deepcopy(m)
+    j = next(i for i, x in enumerate(m) if len(x["completed"]) >= 2)
+    x = m[j]["completed"].pop()
+    m[j].update(status="error", error_shard=x, error="OSError", error_stage="write")
+    if not keep_file:
+        sh = [y for y in sh if [y["s"], y["g"], y["r_from"], y["r_to"]] != x]
+    return sh, m, x
+
+
+def test_error_manifest_blocks_merge_as_job_incomplete(cal):
+    sh, m, x = _error_job(cal)
+    e = _merge_code(sh, cal, manifests=m)
+    assert e.code == "JOB_INCOMPLETE" and str(tuple(x)) in str(e)
+    # the error shard is accounted for: the only finding is the unfinished job
+    assert [f[0] for f in e.diagnostics["manifest_findings"]] == ["JOB_INCOMPLETE"]
+    assert x in e.diagnostics["gaps"] or [x[0], x[1]] in e.diagnostics["missing_cells"]
+
+
+def test_error_shard_with_a_file_is_a_mismatch(cal):
+    sh, m, x = _error_job(cal, keep_file=True)
+    e = _merge_code(sh, cal, manifests=m)
+    assert e.code == "JOB_INCOMPLETE"
+    assert any(f[0] == "MANIFEST_MISMATCH" and "error shard with a file" in f[1]
+               for f in e.diagnostics["manifest_findings"])
+
+
+def test_error_shard_claimed_by_two_jobs(cal):
+    sh, m, x = _error_job(cal)
+    other = next(y for y in m if y["status"] == "completed")
+    other["assigned"].append(x)
+    other.update(status="error", error_shard=x, error="OSError", error_stage="run")
+    e = _merge_code(sh, cal, manifests=m)
+    assert any(f[0] == "DUPLICATE" for f in e.diagnostics["manifest_findings"])
+
+
+def test_legacy_error_manifest_with_attempted_shard_in_not_run_is_rejected(cal):
+    sh, m, x = _error_job(cal)
+    j = next(i for i, y in enumerate(m) if y["status"] == "error")
+    m[j].update(error_shard=None)
+    m[j]["not_run"] = [x]                                    # the R3.3 representation
+    assert _merge_code(sh, cal, manifests=m).code == "MALFORMED"
+
+
+def test_completed_manifests_still_merge(cal, shards):
+    assert merge(shards, cal)["kind"]
 
 def test_sample_integrity_with_gap_overlap_and_not_run_is_fully_reported(cal):           # 9
     sh = _shards_without(cal, 0, 0, 1000)
@@ -1580,6 +1659,7 @@ def test_sample_integrity_with_gap_overlap_and_not_run_is_fully_reported(cal):  
     man = {"kind": g2b.JOB_MANIFEST_KIND, "schema": g2b.SCHEMA, "numeric_spec": g2b.NUMERIC_SPEC,
            "calibration_sha256": cal["calibration_sha256"], "assigned": [[0, 0, 1000, 2000],
            [3, 4, 2000, 3000]], "completed": [], "status": "failed", "not_run": [[3, 4, 2000, 3000]],
+           "error_shard": None, "error": None, "error_stage": None,
            "failed": {"shard": [0, 0, 1000, 2000], "r": 1500}, "job": 0, "n_jobs": 1,
            "shard_size": 1000, "env": dict(ENV), "provenance": dict(PV0),
            "stat_modules_sha256": STAT, "orchestrator_sha256": ORCH}
@@ -1747,8 +1827,8 @@ def test_missing_duplicate_and_inconsistent_job_manifests(cal):
 def test_unfinished_job_blocks_even_when_all_files_exist(cal):
     sh, m = _mans(cal)
     m = copy.deepcopy(m)
-    m[5].update(status="error", error="OSError", error_stage="write",
-                not_run=m[5]["completed"], completed=[])
+    x = m[5]["completed"].pop()                         # its file is present
+    m[5].update(status="error", error="OSError", error_stage="write", error_shard=x)
     e = _merge_code(sh, cal, manifests=m)
     assert e.code == "JOB_INCOMPLETE"
     assert any(f[0] == "MANIFEST_MISMATCH" for f in e.diagnostics["manifest_findings"])
@@ -1767,8 +1847,7 @@ def test_shard_assigned_to_two_jobs_blocks(cal):
     sh, m = _mans(cal)
     m = copy.deepcopy(m)
     m[1]["assigned"].append(m[2]["assigned"][0])
-    m[1]["not_run"].append(m[2]["assigned"][0])
-    m[1].update(status="error")
+    m[1].update(status="error", error_shard=m[2]["assigned"][0], error="OSError", error_stage="run")
     e = _merge_code(sh, cal, manifests=m)
     assert e.code in ("JOB_INCOMPLETE", "DUPLICATE")
     assert any(f[0] == "DUPLICATE" for f in e.diagnostics["manifest_findings"])
@@ -1778,6 +1857,7 @@ def test_failed_manifest_without_failure_record_blocks(cal):
     sh, m = _mans(cal)
     m = copy.deepcopy(m)
     x = m[4]["completed"].pop(0)
+    m[4]["assigned"] = m[4]["completed"] + [x]          # execution order: completed, then failed
     m[4].update(status="failed", failed={"shard": x, "r": x[2]})
     m[4]["not_run"] = []
     e = _merge_code(sh, cal, manifests=m)
@@ -1848,7 +1928,9 @@ def test_shard_write_failure_leaves_error_manifest(monkeypatch, tmp_path):
                   "--out-dir", str(out), "--confirm", "STAGE1"])
     man = json.loads((out / "manifest_job000.json").read_text())
     assert man["status"] == "error" and man["error"] == "OSError" and man["error_stage"] == "write"
-    assert len(man["completed"]) == 1 and man["not_run"] == man["assigned"][1:]
+    assert man["completed"] == man["assigned"][:1]               # only the shard that was written
+    assert man["error_shard"] == man["assigned"][1]              # attempted, write failed
+    assert man["not_run"] == man["assigned"][2:]                 # never attempted
     assert len(list(out.glob("shard_*.json"))) == 1     # the failed write left no file
     g2b.validate_manifest(man, cal)
 
@@ -1863,7 +1945,10 @@ def test_shard_run_failure_is_labelled_run(monkeypatch, tmp_path):
         mod.main(["s1-run", "--cal", str(cp), "--job", "0", "--n-jobs", "2",
                   "--out-dir", str(tmp_path / "o"), "--confirm", "STAGE1"])
     man = json.loads((tmp_path / "o" / "manifest_job000.json").read_text())
-    assert man["error_stage"] == "run" and man["completed"] == []
+    assert man["error_stage"] == "run" and man["error"] == "RuntimeError" and man["completed"] == []
+    assert man["error_shard"] == man["assigned"][0] and man["not_run"] == man["assigned"][1:]
+    assert not list((tmp_path / "o").glob("shard_*.json"))
+    g2b.validate_manifest(man, _small_k_cal())
 
 
 def test_two_manifests_claiming_the_same_job_index(cal):

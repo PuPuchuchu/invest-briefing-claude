@@ -121,13 +121,16 @@ def cmd_s1_run(a):
     man = {"kind": g2b.JOB_MANIFEST_KIND, "schema": g2b.SCHEMA, "numeric_spec": g2b.NUMERIC_SPEC,
            "job": a.job, "n_jobs": n, "shard_size": a.shard_size,
            "calibration_sha256": cal["calibration_sha256"], "assigned": assigned,
-           "completed": [], "failed": None, "not_run": [], "status": "running",
+           "completed": [], "failed": None, "error_shard": None, "error": None,
+           "error_stage": None, "not_run": [], "status": "running",
            "stat_modules_sha256": stat, "orchestrator_sha256": orch,
            "env": g2b._env(), "provenance": g2b._provenance()}
 
-    def finish(status, done_upto):
+    def finish(status, next_i):
+        # assigned == completed + [failed shard | error shard] + not_run, in this order;
+        # not_run holds only shards that were never attempted
         man["status"] = status
-        man["not_run"] = assigned[done_upto:]
+        man["not_run"] = assigned[next_i:]
         _write(out / f"manifest_job{a.job:03d}.json", man)   # always written before exit
 
     for i, (s, g, r0, r1) in enumerate(assigned):
@@ -137,9 +140,10 @@ def cmd_s1_run(a):
             stage = "write"
             _write(out / f"shard_s{s:02d}_g{g:02d}_r{r0}.json", rec)
         except BaseException as e:                            # record the state, then re-raise
+            man["error_shard"] = [s, g, r0, r1]               # attempted and failed: not "not_run"
             man["error"] = type(e).__name__
             man["error_stage"] = stage
-            finish("error", i)
+            finish("error", i + 1)
             raise
         if rec["kind"] == g2b.SHARD_FAILURE_KIND:
             # explicit failure record is kept for the merge (SAMPLE_INTEGRITY); stop here

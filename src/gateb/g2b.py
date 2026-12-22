@@ -671,21 +671,33 @@ def validate_manifest(man: dict, cal: dict, *, expected_stat_sha: str | None = N
     j, n, sz = man.get("job"), man.get("n_jobs"), man.get("shard_size")
     _need(_is_int(n) and 1 <= n <= MAX_MATRIX_JOBS and _is_int(j) and 0 <= j < n
           and _is_int(sz) and sz >= 1, "MALFORMED", "manifest job / n_jobs / shard_size")
+    def shard(t):
+        return isinstance(t, list) and len(t) == 4 and all(_is_int(y) for y in t)
     lists = [man.get(k) for k in ("assigned", "completed", "not_run")]
-    _need(all(isinstance(x, list) and all(isinstance(t, list) and len(t) == 4
-                                          and all(_is_int(y) for y in t) for t in x)
-              for x in lists), "MALFORMED", "manifest shard lists")
+    _need(all(isinstance(x, list) and all(shard(t) for t in x) for x in lists),
+          "MALFORMED", "manifest shard lists")
     assigned, done, not_run = (list(map(tuple, x)) for x in lists)
-    status, failed = man.get("status"), man.get("failed")
+    _need(len(assigned) == len(set(assigned)), "MALFORMED", "manifest assigns a shard twice")
+    _need(all(k in man for k in ("failed", "error_shard", "error", "error_stage")),
+          "MALFORMED", "manifest state fields")
+    status, failed, err = man.get("status"), man["failed"], man["error_shard"]
     _need(status in ("completed", "failed", "error"), "MALFORMED", "manifest status")
-    _need(failed is None or (isinstance(failed, dict) and isinstance(failed.get("shard"), list)
-                             and len(failed["shard"]) == 4
-                             and all(_is_int(y) for y in failed["shard"])),
+    _need(failed is None or (isinstance(failed, dict) and shard(failed.get("shard"))),
           "MALFORMED", "manifest failed shard")
-    fl = [tuple(failed["shard"])] if failed is not None else []
-    _need(sorted(done + fl + not_run) == sorted(assigned), "MALFORMED", "manifest partition")
-    _need((status == "failed") == bool(fl) and (status != "completed" or not not_run),
-          "MALFORMED", "manifest status vs lists")
+    _need(err is None or shard(err), "MALFORMED", "manifest error shard")
+    # status <-> state fields: exactly one terminal state
+    _need((status == "failed") == (failed is not None)
+          and (status == "error") == (err is not None), "MALFORMED", "manifest status vs state")
+    if status == "error":
+        _need(isinstance(man["error"], str) and man["error"] != ""
+              and man["error_stage"] in ("run", "write"), "MALFORMED", "manifest error fields")
+    else:
+        _need(man["error"] is None and man["error_stage"] is None, "MALFORMED",
+              "manifest error fields")
+    _need(status != "completed" or not not_run, "MALFORMED", "manifest status vs lists")
+    # execution order: assigned == completed + [failed | error shard] + not_run
+    mid = [tuple(failed["shard"])] if failed is not None else ([tuple(err)] if err is not None else [])
+    _need(done + mid + not_run == assigned, "MALFORMED", "manifest partition")
     _check_env(man.get("env"))
     _check_provenance(man.get("provenance"))
 
@@ -710,7 +722,9 @@ def manifest_findings(manifests: list, shard_ranges: list, failure_ranges: list,
             out.append(["MISSING_MANIFEST", f"jobs without manifest {missing[:5]}"])
     unfinished = sorted(m["job"] for m in manifests if m["status"] != "completed")
     if unfinished:
-        out.append(["JOB_INCOMPLETE", f"jobs not completed {unfinished[:5]}"])
+        errs = sorted(tuple(m["error_shard"]) for m in manifests if m["error_shard"])
+        out.append(["JOB_INCOMPLETE", f"jobs not completed {unfinished[:5]}; "
+                                      f"error shards {errs[:3]}"])
     assigned = [tuple(t) for m in manifests for t in m["assigned"]]
     if len(assigned) != len(set(assigned)):
         out.append(["DUPLICATE", "a shard is assigned to two jobs"])
@@ -724,7 +738,10 @@ def manifest_findings(manifests: list, shard_ranges: list, failure_ranges: list,
     if failed != fails:
         out.append(["MANIFEST_MISMATCH", f"failed shards {sorted(failed)[:3]} vs failure "
                                          f"records {sorted(fails)[:3]}"])
-    if set(assigned) != files | fails | {tuple(t) for m in manifests for t in m["not_run"]}:
+    errors = {tuple(m["error_shard"]) for m in manifests if m["error_shard"]}
+    if errors & (files | fails):
+        out.append(["MANIFEST_MISMATCH", f"error shard with a file {sorted(errors & (files | fails))[:3]}"])
+    if set(assigned) != files | fails | errors | {tuple(t) for m in manifests for t in m["not_run"]}:
         out.append(["MANIFEST_MISMATCH", "assigned shards not accounted for"])
     if stage_pv is not None:
         for m in manifests:
@@ -805,6 +822,11 @@ def merge_stage1(shards: Iterable[dict], cal: dict, *, expected_stat_sha: str,
     if failures:      # fail closed; all partition findings are reported alongside
         tot = {t: sum(f["counts"][t] for f in failures) for t in M.INTEGRITY_TYPES}
         raise MergeError("SAMPLE_INTEGRITY", f"{len(failures)} shards; counts {tot}", diag)
+    # a job that stopped with an error is the root cause of the gaps it leaves: report it
+    # as JOB_INCOMPLETE (gaps and other findings stay in the diagnostics)
+    for code, detail in diag["manifest_findings"]:
+        if code == "JOB_INCOMPLETE":
+            raise MergeError(code, detail, diag)
     _need(diag["identical_files"] == 0, "DUPLICATE", "identical shard files", diag)
     _need(not diag["missing_cells"], "MISSING_CELL",
           f"{len(diag['missing_cells'])} cells, first {diag['missing_cells'][:3]}", diag)
