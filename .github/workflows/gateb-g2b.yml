@@ -1,0 +1,182 @@
+name: Gate B G2b
+
+# Gate B G2b (pre-registration v6.9 final §6.7, §7.2). Synthetic data only: no API
+# keys, no secrets, no market data. Manual dispatch only; each stage needs owner
+# approval before it is run.
+#
+#   stage=calibrate : area 5, all 228 candidate cells, one matrix job per task group,
+#                     then a strict merge -> calibration.json (K, exclusions, sha256)
+#   stage=stage1    : area 2, r 1000-2999, every K cell; reads the committed
+#                     calibration file data/gateb/v69/calibration.json ("fixed point 1");
+#                     needs confirm=STAGE1; strict merge -> selection record + report
+#   stage=repro     : §5.2-4 re-run of 3 cells (first 100 r) against the committed
+#                     merged stage-1 file data/gateb/v69/stage1_merged.json
+#
+# Merges run even if a matrix job failed and then fail closed on the missing part,
+# so an incomplete run can never produce a selection.
+#
+# Python and numpy are pinned exactly: stage 1 and repro refuse to run (ENV_MISMATCH)
+# unless numpy, python, bit generator and tuple rule equal those recorded in the
+# committed calibration. The runner image is recorded and reported, not enforced.
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: "calibrate | stage1 | repro"
+        required: true
+      n_jobs:
+        description: "Matrix jobs (<= 256). Empty = recommended: calibrate 228 (one task per job), stage1 114. Jobs queue under the concurrency limit."
+        default: ""
+      confirm:
+        description: "Type STAGE1 to run stage 1 (area 2)"
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CAL_FILE: data/gateb/v69/calibration.json
+  MERGED_FILE: data/gateb/v69/stage1_merged.json
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.p.outputs.matrix }}
+      n_jobs: ${{ steps.p.outputs.n_jobs }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.16"   # exact: stage 1 must match the calibration (ENV_MISMATCH)
+      - run: |
+          python -m pip install --upgrade pip
+          pip install "numpy==2.2.6"
+      - id: p
+        env:
+          STAGE: ${{ inputs.stage }}
+          N_JOBS: ${{ inputs.n_jobs }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          # Empty n_jobs = recommended number capped at the number of tasks (computed by
+          # the planner); an explicit n_jobs must be valid or the plan fails.
+          ARGS=()
+          if [ -n "$N_JOBS" ]; then ARGS=(--n-jobs "$N_JOBS"); fi
+          case "$STAGE" in
+            calibrate) P=$(python scripts/run_gateb_g2b.py cal-plan "${ARGS[@]}") ;;
+            stage1)
+              test "$CONFIRM" = "STAGE1" || { echo "stage1 needs confirm=STAGE1"; exit 1; }
+              P=$(python scripts/run_gateb_g2b.py s1-plan --cal "$CAL_FILE" "${ARGS[@]}") ;;
+            repro) P='{"job":[0],"n_jobs":1}' ;;
+            *) echo "unknown stage"; exit 1 ;;
+          esac
+          echo "matrix=$(python -c 'import json,sys; print(json.dumps({"job": json.loads(sys.argv[1])["job"]}))' "$P")" >> "$GITHUB_OUTPUT"
+          echo "n_jobs=$(python -c 'import json,sys; print(json.loads(sys.argv[1])["n_jobs"])' "$P")" >> "$GITHUB_OUTPUT"
+
+  work:
+    needs: plan
+    if: inputs.stage == 'calibrate' || inputs.stage == 'stage1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.16"   # exact: stage 1 must match the calibration (ENV_MISMATCH)
+      - run: |
+          python -m pip install --upgrade pip
+          pip install "numpy==2.2.6"
+      - env:
+          STAGE: ${{ inputs.stage }}
+          N_JOBS: ${{ needs.plan.outputs.n_jobs }}
+          CONFIRM: ${{ inputs.confirm }}
+          JOB: ${{ matrix.job }}
+        run: |
+          set -euo pipefail
+          if [ "$STAGE" = "calibrate" ]; then
+            python scripts/run_gateb_g2b.py cal-run --job "$JOB" --n-jobs "$N_JOBS" --out-dir out
+          else
+            python scripts/run_gateb_g2b.py s1-run --cal "$CAL_FILE" --job "$JOB" \
+              --n-jobs "$N_JOBS" --out-dir out --confirm "$CONFIRM"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()              # also upload explicit failure records (SAMPLE_INTEGRITY)
+        with:
+          name: part-${{ matrix.job }}
+          path: out/
+          if-no-files-found: error
+
+  merge:
+    needs: [plan, work]
+    if: always() && needs.plan.result == 'success' && (inputs.stage == 'calibrate' || inputs.stage == 'stage1')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.16"   # exact: stage 1 must match the calibration (ENV_MISMATCH)
+      - run: |
+          python -m pip install --upgrade pip
+          pip install "numpy==2.2.6"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: in/
+          merge-multiple: true
+      - env:
+          STAGE: ${{ inputs.stage }}
+          WORK_RESULT: ${{ needs.work.result }}
+        run: |
+          set -euo pipefail
+          mkdir -p result
+          if [ "$STAGE" = "calibrate" ]; then
+            python scripts/run_gateb_g2b.py cal-merge --in-dir in --out result/calibration.json \
+              --runtime-out result/calibration_runtime.json
+          else
+            python scripts/run_gateb_g2b.py s1-merge --cal "$CAL_FILE" --in-dir in \
+              --out result/stage1_merged.json --diagnostics-out diag/stage1_merge_diagnostics.json
+            python scripts/run_gateb_g2b.py select --cal "$CAL_FILE" --merged result/stage1_merged.json \
+              --out result/selection.json --report-out result/stage1_report.json
+          fi
+          # A merge that succeeded although a matrix job did not is impossible by
+          # construction (missing parts fail the merge); fail loudly if it ever happens.
+          test "$WORK_RESULT" = "success" || { echo "matrix job not successful"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: g2b-${{ inputs.stage }}-result
+          path: result/
+      - uses: actions/upload-artifact@v4
+        if: failure()             # findings of a failed merge (never a merged result)
+        with:
+          name: g2b-${{ inputs.stage }}-merge-diagnostics
+          path: diag/
+          if-no-files-found: ignore
+
+  repro:
+    needs: plan
+    if: inputs.stage == 'repro'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.16"   # exact: stage 1 must match the calibration (ENV_MISMATCH)
+      - run: |
+          python -m pip install --upgrade pip
+          pip install "numpy==2.2.6"
+      - run: |
+          mkdir -p result
+          python scripts/run_gateb_g2b.py repro --cal "$CAL_FILE" --merged "$MERGED_FILE" \
+            --out result/repro.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: g2b-repro-result
+          path: result/
