@@ -25,7 +25,11 @@ STAT = V.stat_modules_sha256(g2b.pkg_dir())
 ORCH = g2b.orchestrator_sha256(g2b.pkg_dir())
 PROCS = M.PROCEDURE_ORDER
 ENV = {"numpy": "2.2.6", "python": "3.12.16", "bitgenerator": "PCG64", "tuple_rule": M.TUPLE_RULE,
-       "runner_image_os": "ubuntu24", "runner_image_version": "20261214.1"}
+       "runner_image_os": "ubuntu24", "runner_image_version": "20261214.1",
+       "cpu_model": "AMD EPYC 7763", "cpu_features": "SSE42,AVX,FMA3,AVX2",
+       "probe_event": "1" * 64, "probe_float": "2" * 64}
+ENV2 = dict(ENV, runner_image_version="20261221.2", cpu_model="Intel Xeon 8370C",
+            cpu_features="SSE42,AVX,FMA3,AVX2,AVX512F", probe_float="3" * 64)   # another host
 NUM0 = {k: 0 for k in g2b.NUMERICAL_KEYS}
 PV0 = {"git_sha": "a" * 40, "workflow_ref": "o/r/.github/workflows/gateb-g2b.yml@refs/heads/x",
        "workflow_sha": "a" * 40, "run_id": "1001", "run_attempt": "1",
@@ -55,7 +59,8 @@ def cal_record(s, g, cls="FEASIBLE"):
             "chunks": [10, 8 if cls == "GRID_INFEASIBLE" else 0],
             "numerical": dict(NUM0), "kappa": sim.KAPPA, "env": dict(ENV),
             "numeric_spec": g2b.NUMERIC_SPEC, "provenance": dict(PV0),
-            "sample_integrity": copy.deepcopy(SI0),
+            "sample_integrity": copy.deepcopy(SI0), "skipped": {"newton": [], "restart": []},
+            "numerical_rules": M.NUMERICAL_RULES,
             "newton_windows": sim.CALIB_MIN_WINDOWS, "grid_windows": 200_000,
             "stat_modules_sha256": STAT, "orchestrator_sha256": ORCH}
 
@@ -636,11 +641,12 @@ def test_numerical_failure_stops_calibration_and_never_excludes():
 
 def test_mixed_calibration_environments_fail_closed():
     rs = cal_records()
-    rs[100]["env"]["runner_image_version"] = "20261221.2"
-    _expect(rs, "ENV_MISMATCH")
-    rs = cal_records()
     rs[100]["env"]["numpy"] = "2.5.3"
     _expect(rs, "ENV_MISMATCH")
+    for key in ("python", "probe_event"):              # every strict key (bitgenerator and
+        rs = cal_records()                             # tuple_rule are fixed by _check_env)
+        rs[100]["env"][key] = "x"
+        _expect(rs, "ENV_MISMATCH")
     rs = cal_records()
     del rs[100]["env"]["runner_image_os"]
     _expect(rs, "PROVENANCE")
@@ -650,7 +656,7 @@ def test_mixed_calibration_environments_fail_closed():
 
 
 def test_calibration_env_is_kept_in_merged_file(cal):
-    assert cal["env"] == ENV and cal["kappa"] == sim.KAPPA
+    assert cal["env"] == g2b.generator_env(ENV) and cal["kappa"] == sim.KAPPA
     assert all("numerical" in c for c in cal["cells"])
 
 
@@ -689,7 +695,7 @@ def test_shard_env_needs_runner_fields(cal, shards):
         merge(sh, cal)
     assert e.value.code == "PROVENANCE"
     sh = copy.deepcopy(shards)
-    sh[3]["env"]["runner_image_version"] = "other"
+    sh[3]["env"]["probe_event"] = "9" * 64              # decides events differently
     with pytest.raises(g2b.MergeError) as e:
         merge(sh, cal)
     assert e.value.code == "ENV_MISMATCH"
@@ -837,9 +843,9 @@ def test_nonfinite_step_is_counted_under_its_own_name(monkeypatch):
 def test_event_names_cover_every_newton_exit():
     assert set(g2b.NUMERICAL_KEYS) == {f"{ph}_{ev}" for ph in ("newton", "restart")
                                        for ev in M.NEWTON_EVENTS} | {"grid_nonfinite"}
-    assert len(g2b.NUMERICAL_KEYS) == 11
+    assert len(g2b.NUMERICAL_KEYS) == 13
     assert set(g2b.FALLBACK_NUMERICAL) == {"grid_nonfinite"} | {
-        f"restart_{ev}" for ev in M.NEWTON_EVENTS}
+        f"restart_{ev}" for ev in M.NEWTON_EVENTS if ev != "linesearch_outside_moment"}
 
 
 @pytest.mark.parametrize("key,value", [("numpy", "0.0.0-other"), ("python", "0.0.0-other"),
@@ -872,9 +878,9 @@ def test_runner_image_difference_is_reported_not_blocking(cal):
     for x in sh:
         x["env"] = dict(ENV, runner_image_version="20261228.1")
     m = merge(sh, cal)
-    assert m["env"]["runner_image_version"] != m["env_calibration"]["runner_image_version"]
+    assert m["env"] == m["env_calibration"] and m["hosts"] != m["hosts_calibration"]
     rep = g2b.report(m, cal)
-    assert rep["runner_image_same_as_calibration"] is False
+    assert rep["runner_image_same_as_calibration"] is False and rep["cpu_same_as_calibration"] is True
     assert g2b.report(merge(all_shards(cal), cal), cal)["runner_image_same_as_calibration"] is True
 
 
@@ -1957,3 +1963,454 @@ def test_two_manifests_claiming_the_same_job_index(cal):
     m[3]["job"] = m[4]["job"]                          # distinct shards, same job index
     e = _merge_code(sh, cal, manifests=m)
     assert e.code == "DUPLICATE" and e.diagnostics["manifest_findings"][0][1] == "two manifests for one job"
+
+
+# ---------------------------------------------------------------------------
+# R3.5: hosts (runner image, CPU) may differ and are recorded; the generator environment
+# including the event probe may not; two calibration runs are compared level by level
+
+def test_mixed_hosts_calibration_merges_and_is_recorded():
+    rs = cal_records()
+    for i in (3, 100, 227):
+        rs[i]["env"] = dict(ENV2)
+    rs[100]["provenance"] = dict(PV0, run_attempt="2")            # a re-run job
+    m, plain = _merge_cal(rs), _merge_cal(cal_records())
+    assert m["host_mix"] == {"runner_images": 2, "cpu_types": 2, "float_results": 2}
+    by_cpu = {h["cpu_model"]: h["cells"] for h in m["hosts"]}
+    assert by_cpu == {ENV["cpu_model"]: 225, ENV2["cpu_model"]: 3}
+    idx = next(i for i, h in enumerate(m["hosts"]) if h["cpu_model"] == ENV2["cpu_model"])
+    assert [i for i, h in enumerate(m["cell_hosts"]) if h[0] == idx] == [3, 100, 227]
+    assert m["cell_hosts"][100] == [idx, "2"] and m["cell_hosts"][99][1] == "1"
+    # numerical content and K are unaffected; the run identity is not
+    assert m["cells_sha256"] == plain["cells_sha256"] and m["K"] == plain["K"]
+    assert m["calibration_sha256"] != plain["calibration_sha256"]
+    assert plain["host_mix"] == {"runner_images": 1, "cpu_types": 1, "float_results": 1}
+
+
+@pytest.mark.parametrize("key", ["cpu_model", "cpu_features", "probe_event", "probe_float"])
+def test_env_needs_cpu_and_probe_fields(key):
+    rs = cal_records()
+    del rs[5]["env"][key]
+    _expect(rs, "PROVENANCE")
+    rs = cal_records()
+    rs[5]["env"][key] = 7
+    _expect(rs, "PROVENANCE")
+
+
+def test_probe_fields_are_never_null():
+    for key in ("probe_event", "probe_float"):
+        rs = cal_records()
+        rs[5]["env"][key] = None
+        _expect(rs, "PROVENANCE")
+
+
+def test_mixed_hosts_stage1_merges_with_job_counts(cal, shards):
+    sh = copy.deepcopy(shards)
+    sh[0]["env"] = dict(ENV2)
+    mans = auto_manifests(sh, cal)
+    for x in mans:
+        x["env"] = dict(ENV)
+    mans[0]["env"] = dict(ENV2)
+    m = merge(sh, cal, manifests=mans)
+    plain = merge(shards, cal)
+    got = {h["cpu_model"]: (h["shards"], h["jobs"]) for h in m["hosts"]}
+    assert got == {ENV2["cpu_model"]: (1, 1), ENV["cpu_model"]: (len(sh) - 1, len(mans) - 1)}
+    assert m["cells_sha256"] == plain["cells_sha256"]
+    rep = g2b.report(m, cal)
+    assert rep["host_mix_stage1"]["cpu_types"] == 2 and rep["host_mix_calibration"]["cpu_types"] == 1
+    assert rep["cpu_same_as_calibration"] is False
+
+
+def test_event_probe_must_match_the_calibration(cal, shards):
+    sh = copy.deepcopy(shards)
+    for x in sh:
+        x["env"]["probe_event"] = "9" * 64                          # uniform within stage 1
+    assert _merge_code(sh, cal).code == "ENV_MISMATCH"
+
+
+def test_manifest_from_a_different_generator_env_blocks(cal, shards):
+    mans = auto_manifests(shards, cal)
+    mans[2]["env"]["numpy"] = "2.5.3"
+    assert _merge_code(shards, cal, manifests=mans).code == "ENV_MISMATCH"
+
+
+def test_numeric_probe_levels(monkeypatch):
+    """Last-digit changes alter only probe_float; a changed event alters probe_event."""
+    g2b._numeric_probe.cache_clear()
+    ev, fl = g2b._numeric_probe()
+    assert len(ev) == len(fl) == 64
+    g2b._numeric_probe.cache_clear()
+    assert g2b._numeric_probe() == (ev, fl)
+    real_p, real_e = sim.prices, sim.events
+
+    def nudged(*a, **k):
+        m = real_p(*a, **k)
+        m.closes[0, 0, 5] = np.nextafter(m.closes[0, 0, 5], np.inf)
+        return m
+    monkeypatch.setattr(sim, "prices", nudged)
+    g2b._numeric_probe.cache_clear()
+    e2, f2 = g2b._numeric_probe()
+    assert e2 == ev and f2 != fl
+    monkeypatch.setattr(sim, "prices", real_p)
+
+    real_l = np.linalg.lstsq                                       # solver differences count too
+    monkeypatch.setattr(np.linalg, "lstsq", lambda *a, **k: (
+        np.nextafter(real_l(*a, **k)[0], np.inf),))
+    g2b._numeric_probe.cache_clear()
+    e4, f4 = g2b._numeric_probe()
+    assert e4 == ev and f4 != fl
+    monkeypatch.setattr(np.linalg, "lstsq", real_l)
+
+    def flipped(sm):
+        out = list(real_e(sm))
+        out[0] = out[0].copy()
+        out[0][0] = ~out[0][0]
+        return tuple(out)
+    monkeypatch.setattr(sim, "events", flipped)
+    g2b._numeric_probe.cache_clear()
+    e3, f3 = g2b._numeric_probe()
+    assert e3 != ev and f3 == fl
+    monkeypatch.undo()
+    g2b._numeric_probe.cache_clear()
+
+
+def _cal_b(edit=None, excluded=()):
+    rs = cal_records(excluded)
+    for r in rs:
+        r["env"] = dict(ENV2)
+        r["provenance"] = dict(PV0, run_id="2002")
+    if edit:
+        edit(rs)
+    return _merge_cal(rs)
+
+
+def test_compare_identical_runs_on_different_hosts():
+    out = g2b.compare_calibrations(_merge_cal(cal_records()), _cal_b())
+    assert out["verdict"] == "IDENTICAL" and out["cells_on_a_different_cpu_type"] == 228
+    assert out["cells_sha256"][0] == out["cells_sha256"][1]
+    assert out["calibration_sha256"][0] != out["calibration_sha256"][1]
+    assert len(out["nearest_to_tolerance_a"]) == 5
+
+
+def test_compare_separates_values_path_classification_and_k():
+    a = _merge_cal(cal_records())
+    i = 1 * g2b.N_G + 7
+
+    def last_digit(rs):
+        rs[i]["params"]["mu_b"] = float(np.nextafter(rs[i]["params"]["mu_b"], 1))
+    out = g2b.compare_calibrations(a, _cal_b(last_digit))
+    assert out["verdict"] == "VALUES_DIFFER" and [v["cell"] for v in out["values_differ"]] == [[1, 7]]
+    assert 0 < out["max_rel"] < 1e-15 and 0 < out["max_abs"] < 1e-15
+    assert out["K_differs"] == {"only_a": [], "only_b": []}
+
+    out = g2b.compare_calibrations(a, _cal_b(lambda rs: rs[i].update(newton_iters=3)))
+    assert out["verdict"] == "PATH_DIFFERS" and out["path_differs"] == [[1, 7]]
+
+    out = g2b.compare_calibrations(a, _cal_b(excluded=[(1, 7)]))
+    assert out["verdict"] == "K_DIFFERS" and out["K_differs"] == {"only_a": [[1, 7]], "only_b": []}
+    assert out["classification_differs"] == [{"cell": [1, 7], "a": "FEASIBLE", "b": "GRID_INFEASIBLE"}]
+
+
+def test_compare_classification_difference_without_k_difference():
+    def moment(rs):
+        j = 1 * g2b.N_G + 7
+        rs[j].update(classification="MOMENT_VIOLATION", residual_max=0.001)
+        rs[j]["params"]["lam_s"] = 1e6
+    out = g2b.compare_calibrations(_merge_cal(cal_records([(1, 7)])), _cal_b(moment))
+    assert out["verdict"] == "CLASSIFICATION_DIFFERS" and not any(out["K_differs"].values())
+
+
+def test_compare_rejects_other_code_or_generator():
+    a = _merge_cal(cal_records())
+    b = _cal_b()
+    for key, val, code in (("orchestrator_sha256", "f" * 64, "PROVENANCE"),
+                           ("env", dict(b["env"], numpy="2.5.3"), "ENV_MISMATCH")):
+        x = {k: v for k, v in b.items() if k != "calibration_sha256"}
+        x[key] = val
+        x["calibration_sha256"] = g2b.sha256_of(x)
+        with pytest.raises(g2b.MergeError) as e:
+            g2b.compare_calibrations(a, x)
+        assert e.value.code == code
+    with pytest.raises(g2b.MergeError):
+        g2b.compare_calibrations(a, dict(b, K_size=1))              # tampered
+
+
+def test_cli_cal_compare_exit_codes(tmp_path):
+    mod = _cli()
+    f = {n: tmp_path / f"{n}.json" for n in ("a", "b", "c", "out")}
+    f["a"].write_text(json.dumps(_merge_cal(cal_records())))
+    f["b"].write_text(json.dumps(_cal_b()))
+    f["c"].write_text(json.dumps(_cal_b(excluded=[(1, 7)])))
+    assert mod.main(["cal-compare", "--a", str(f["a"]), "--b", str(f["b"]), "--out", str(f["out"])]) == 0
+    with pytest.raises(SystemExit) as e:
+        mod.main(["cal-compare", "--a", str(f["a"]), "--b", str(f["c"]), "--out", str(f["out"])])
+    assert e.value.code == 4 and json.loads(f["out"].read_text())["verdict"] == "K_DIFFERS"
+
+
+def test_runtime_summary_counts_jobs_by_host():
+    rows = [{"s": 0, "g": g, "seconds": 1.0, "job": g // 2,
+             "host": g2b.host_env(ENV2 if g < 2 else ENV)} for g in range(6)]
+    out = g2b.runtime_summary(rows)["jobs_by_host"]
+    assert {h["cpu_model"]: h["jobs"] for h in out} == {ENV2["cpu_model"]: 1, ENV["cpu_model"]: 2}
+
+
+def test_cal_run_writes_job_and_host(monkeypatch, tmp_path):
+    mod = _cli()
+    monkeypatch.setattr(mod.g2b, "run_calibration_task",
+                        lambda s, g: ({"env": dict(ENV)}, {"s": s, "g": g, "seconds": 0.0}))
+    assert mod.main(["cal-run", "--job", "3", "--out-dir", str(tmp_path)]) == 0
+    rt = json.loads(next(tmp_path.glob("rt_*.json")).read_text())
+    assert rt["job"] == 3 and rt["host"] == g2b.host_env(ENV)
+
+
+# ---------------------------------------------------------------------------
+# Numerical rules v2 (N2/N5): a restart line search whose skipped candidates all validly
+# violate the moment condition does not decide the class; everything else still does
+
+RHO0 = sim.COMBOS[0][1]
+LMAX = math.log(M.lam_max(RHO0) / 0.999)             # moment condition: log lambda < LMAX
+
+
+def test_moment_status_separates_violated_from_undefined():
+    st = lambda *a: M.moment_status(*a, RHO0)                               # noqa: E731
+    assert st(0.0, 0.0, 0.0) == st(0.0, 0.0, LMAX - 1e-9) == M.MOMENT_OK
+    assert st(0.0, 0.0, LMAX + 1e-9) == st(5.0, -5.0, 190.0) == M.MOMENT_VIOLATED
+    assert st(0.0, 0.0, 800.0) == st(0.0, 0.0, 1e300) == M.MOMENT_VIOLATED  # exp overflows
+    assert st(-27.0, 34.0, -213.0) == st(0.0, 0.0, -1e4) == M.MOMENT_OK     # mu is not in a_max
+    for bad in (NAN, math.inf, -math.inf, None, "x"):
+        for i in range(3):
+            a = [0.0, 0.0, 190.0]
+            a[i] = bad
+            assert st(*a) == M.MOMENT_UNDEFINED
+    # why moment_ok alone is not enough: it gives a definite answer for NaN
+    assert sim.moment_ok(sim.EffectParams(0.0, 0.0, NAN), RHO0) is True
+
+
+def test_moment_status_failed_evaluation_is_undefined(monkeypatch):
+    for f in (lambda *a, **k: NAN, lambda *a, **k: math.inf, lambda *a, **k: 1 / 0):
+        monkeypatch.setattr(sim, "moment_components", f)
+        assert M.moment_status(0.0, 0.0, 190.0, RHO0) == M.MOMENT_UNDEFINED
+
+
+def _restart_search(monkeypatch, step, bad=lambda p: True, good=None):
+    """S7b/g0 with synthetic pilots: first Newton and restart both reach a line search with
+    the given full step; `bad` candidates are non-finite, others do not improve."""
+    monkeypatch.setattr(M, "chunk_count", lambda *a, **k: 1)
+    monkeypatch.setattr(M, "grids", lambda t, rho: {"mu_b": (0.3,), "mu_s": (-0.3,),
+                                                    "log_lam_s": (0.0,)})
+    calls = []
+
+    def pilot(g, v, n, p, size=100, kappa=sim.KAPPA, integrity=None):
+        calls.append(p)
+        near = (abs(p.mu_b) < 0.01 or abs(p.mu_b - 0.3) < 0.01) and abs(math.log(p.lam_s or 1)) < 0.1
+        if not near and good is not None and good(p):
+            return {q: 0.3 for q in C.QUESTIONS}
+        x = NAN if not near and bad(p) else 0.25
+        return {q: x for q in C.QUESTIONS}
+    monkeypatch.setattr(M, "pilot_d", pilot)
+    monkeypatch.setattr(M.np.linalg, "lstsq",
+                        lambda a, b, rcond=None: (np.array(step, dtype=float), None, 3, None))
+    return M.calibrate("S7b", 0), calls
+
+
+def test_all_skipped_outside_moment_is_grid_infeasible(monkeypatch):
+    c, _ = _restart_search(monkeypatch, [15.0, -15.0, 192.0])
+    assert c.classification == "GRID_INFEASIBLE" and c.restarted
+    assert c.numerical["restart_linesearch_outside_moment"] == 1
+    assert c.numerical["restart_linesearch_nonfinite"] == 0
+    assert len(c.skipped["restart"]) == 6 and {x[3] for x in c.skipped["restart"]} == {"violated"}
+    assert c.skipped["restart"][0][:3] == [15.3, -15.3, 192.0]
+
+
+def test_one_skipped_candidate_inside_moment_keeps_numerical_failure(monkeypatch):
+    c, _ = _restart_search(monkeypatch, [15.0, -15.0, 60.0])         # 60/32 = 1.9 < LMAX = 3.13
+    st = [x[3] for x in c.skipped["restart"]]
+    assert "ok" in st and "violated" in st
+    assert c.classification == M.NUMERICAL_FAILURE
+    assert c.numerical["restart_linesearch_nonfinite"] == 1
+    assert c.numerical["restart_linesearch_outside_moment"] == 0
+
+
+def test_undefined_moment_status_keeps_numerical_failure(monkeypatch):
+    monkeypatch.setattr(sim, "moment_components", lambda *a, **k: NAN)
+    c, _ = _restart_search(monkeypatch, [15.0, -15.0, 192.0])
+    assert {x[3] for x in c.skipped["restart"]} == {"undefined"}
+    assert c.classification == M.NUMERICAL_FAILURE
+
+
+def test_mixed_finite_and_outside_candidates(monkeypatch):
+    c, _ = _restart_search(monkeypatch, [15.0, -15.0, 192.0], bad=lambda p: p.lam_s > 1e4)
+    assert 0 < len(c.skipped["restart"]) < 6 and c.classification == "GRID_INFEASIBLE"
+
+
+def test_unrelated_events_still_decide(monkeypatch):
+    """A non-finite grid point is not excused by an outside-moment restart search."""
+    _restart_search(monkeypatch, [15.0, -15.0, 192.0])
+    inner = M.pilot_d
+    monkeypatch.setattr(M, "grids", lambda t, rho: {"mu_b": (0.3,), "mu_s": (-0.3, -0.2),
+                                                    "log_lam_s": (0.0,)})
+    monkeypatch.setattr(M, "pilot_d", lambda g, v, n, p, *a, **k: {q: NAN for q in C.QUESTIONS}
+                        if v == 1 and p.mu_s == -0.2 else inner(g, v, n, p, *a, **k))
+    c = M.calibrate("S7b", 0)
+    assert c.numerical["restart_linesearch_outside_moment"] == 1 and c.numerical["grid_nonfinite"] == 1
+    assert c.classification == M.NUMERICAL_FAILURE
+
+
+def test_exp_overflow_is_skipped_not_raised(monkeypatch):
+    c, calls = _restart_search(monkeypatch, [1.0, -1.0, 40000.0])    # 40000/32 = 1250 > 709
+    assert c.classification == "GRID_INFEASIBLE" and len(c.skipped["restart"]) == 6
+    assert all(math.isfinite(p.lam_s) for p in calls)                # never simulated
+
+
+def test_lambda_underflow_improvement_is_not_accepted(monkeypatch):
+    c, _ = _restart_search(monkeypatch, [1.0, -1.0, -40000.0], good=lambda p: p.lam_s == 0.0)
+    assert c.classification == M.NUMERICAL_FAILURE                   # moment condition holds at 0
+    assert c.params.lam_s > 0 and c.numerical["restart_linesearch_nonfinite"] == 1
+
+
+def _outside_rec(monkeypatch, step=(15.0, -15.0, 192.0)):
+    """Merge-ready S7b/g0 record made by the real calibrate + record code."""
+    with monkeypatch.context() as m:
+        _restart_search(m, list(step))
+        s7b = next(i for i, sc in enumerate(sim.SCENARIOS) if sc.sid == "S7b")
+        rec, _rt = g2b.run_calibration_task(s7b, 0)
+    rec.update(env=dict(ENV), provenance=dict(PV0))
+    return s7b, rec
+
+
+def _with(rec, s):
+    rs = cal_records()
+    rs[s * g2b.N_G] = copy.deepcopy(rec)
+    return rs
+
+
+def test_outside_moment_record_merges_and_is_listed(monkeypatch):
+    s, rec = _outside_rec(monkeypatch)
+    m = _merge_cal(_with(rec, s))
+    assert m["outside_moment_cells"] == [[s, 0]] and [s, 0] not in m["K"]
+    assert {"s": s, "g": 0, "classification": "GRID_INFEASIBLE"} in m["excluded"]
+    assert m["numerical_rules"] == M.NUMERICAL_RULES
+    assert m["cells"][s * g2b.N_G]["skipped"] == rec["skipped"]
+
+
+def test_numerical_failure_record_still_stops_the_merge(monkeypatch):
+    s, rec = _outside_rec(monkeypatch, (15.0, -15.0, 60.0))
+    _expect(_with(rec, s), "NUMERICAL_FAILURE")
+
+
+@pytest.mark.parametrize("edit,code", [
+    (lambda r: r["skipped"]["restart"][0].__setitem__(2, 0.5), "CLASS_INCONSISTENT"),     # inside
+    (lambda r: r["skipped"]["restart"][0].__setitem__(3, "ok"), "CLASS_INCONSISTENT"),
+    (lambda r: r["skipped"]["restart"][0].__setitem__(0, None), "CLASS_INCONSISTENT"),    # undefined
+    (lambda r: r["skipped"].update(restart=[]), "CLASS_INCONSISTENT"),
+    (lambda r: r["numerical"].update(restart_linesearch_outside_moment=0), "CLASS_INCONSISTENT"),
+    (lambda r: r["numerical"].update(restart_linesearch_outside_moment=0,
+                                     restart_linesearch_nonfinite=1), "CLASS_INCONSISTENT"),
+    # a deciding event erased from the counters: the candidates still show it
+    (lambda r: (r["skipped"]["restart"].__setitem__(0, [0.3, -0.3, 0.5, "ok"]),
+                r["numerical"].update(restart_linesearch_outside_moment=0)), "CLASS_INCONSISTENT"),
+    (lambda r: r["skipped"]["restart"].append([0.0, 0.0, 99.0, "violated"]), "MALFORMED"),
+    (lambda r: r["skipped"]["restart"][0].pop(), "MALFORMED"),
+    (lambda r: r["skipped"].pop("newton"), "MALFORMED"),
+    (lambda r: r.pop("skipped"), "MALFORMED"),
+    (lambda r: r.update(numerical_rules="v1"), "PROVENANCE"),
+])
+def test_merge_recomputes_the_outside_moment_claim(monkeypatch, edit, code):
+    s, rec = _outside_rec(monkeypatch)
+    rec = copy.deepcopy(rec)
+    edit(rec)
+    _expect(_with(rec, s), code)
+
+
+def test_compare_skipped_candidates_values_vs_path(monkeypatch):
+    s, rec = _outside_rec(monkeypatch)
+    a = _merge_cal(_with(rec, s))
+    x = copy.deepcopy(rec)
+    x["skipped"]["restart"][0][2] += 2.0 ** -10                      # 192 -> exact difference
+    x["skipped"]["newton"][1][0] += 0.5                                # 7.5 -> 8.0, other phase
+    out = g2b.compare_calibrations(a, _merge_cal(_with(x, s)))
+    assert out["verdict"] == "VALUES_DIFFER" and out["skipped_coordinates_differ"] == [
+        {"cell": [s, 0], "max_abs": 0.5, "max_rel": 0.0625, "null_mismatch": False}]
+    assert out["skipped_max_abs"] == 0.5 and out["skipped_max_rel"] == 0.0625
+    assert out["max_abs"] == out["max_rel"] == 0.0 and out["values_differ"] == []   # kept apart
+    same = g2b.compare_calibrations(a, a)
+    assert same["skipped_structure_differs"] == out["skipped_structure_differs"] == []
+    assert same["verdict"] == "IDENTICAL" and same["skipped_max_abs"] == same["skipped_max_rel"] == 0.0
+    y = copy.deepcopy(rec)
+    y["skipped"]["restart"].pop()
+    y["skipped"]["restart"][0][2] += 1.0                # not reported as a coordinate difference
+    out = g2b.compare_calibrations(a, _merge_cal(_with(y, s)))
+    assert out["verdict"] == "PATH_DIFFERS" and out["path_differs"] == [[s, 0]]
+    v = ["violated"]
+    assert out["skipped_structure_differs"] == [
+        {"cell": [s, 0], "statuses": {"newton": [v * 6, v * 6], "restart": [v * 6, v * 5]},
+         "candidate_count_mismatch": True}]
+    assert out["skipped_coordinates_differ"] == [] and out["skipped_max_abs"] == 0.0
+    assert out["values_differ"] == [] and out["max_abs"] == 0.0
+    # the other way round, and in the other phase
+    z = copy.deepcopy(rec)
+    z["skipped"]["newton"].pop()
+    out = g2b.compare_calibrations(_merge_cal(_with(z, s)), a)
+    assert out["verdict"] == "PATH_DIFFERS"
+    assert out["skipped_structure_differs"][0]["statuses"]["newton"] == [v * 5, v * 6]
+    assert out["skipped_structure_differs"][0]["candidate_count_mismatch"] is True
+
+
+def test_compare_reports_measured_cpu_diversity():
+    a = _merge_cal(cal_records())
+    same = g2b.compare_calibrations(a, _merge_cal(cal_records()))
+    assert same["cross_cpu_evidence"] is False and same["cells_with_a_different_float_probe"] == 0
+    rs = cal_records()
+    for i in range(5):
+        rs[i]["env"] = dict(ENV2)
+    out = g2b.compare_calibrations(a, _merge_cal(rs))
+    assert out["cross_cpu_evidence"] is True and out["cells_on_a_different_cpu_type"] == 5
+    assert out["cells_with_a_different_float_probe"] == 5
+    assert [[t["cells"] for t in ty] for ty in out["cpu_types"]] == [[228], [223, 5]]
+
+
+def test_compare_skipped_coordinate_null_on_one_side(monkeypatch):
+    """Both undefined (another coordinate is null), but one more null on one side only."""
+    s, rec = _outside_rec(monkeypatch)
+    x = copy.deepcopy(rec)
+    x["numerical"].update(newton_linesearch_outside_moment=0, newton_linesearch_nonfinite=1)
+    x["skipped"]["newton"][0] = [None, 1.0, 2.0, "undefined"]
+    y = copy.deepcopy(x)
+    y["skipped"]["newton"][0] = [None, None, 2.0, "undefined"]
+    out = g2b.compare_calibrations(_merge_cal(_with(x, s)), _merge_cal(_with(y, s)))
+    assert out["verdict"] == "VALUES_DIFFER"
+    assert out["skipped_coordinates_differ"] == [
+        {"cell": [s, 0], "max_abs": 0.0, "max_rel": 0.0, "null_mismatch": True}]
+
+
+def test_compare_skipped_status_change_with_equal_counts(monkeypatch):
+    s, rec = _outside_rec(monkeypatch)
+    x = copy.deepcopy(rec)
+    x["skipped"]["newton"][0] = [0.0, 0.0, 0.5, "ok"]
+    x["numerical"].update(newton_linesearch_outside_moment=0, newton_linesearch_nonfinite=1)
+    out = g2b.compare_calibrations(_merge_cal(_with(rec, s)), _merge_cal(_with(x, s)))
+    assert out["verdict"] == "PATH_DIFFERS"
+    d, = out["skipped_structure_differs"]
+    assert d["candidate_count_mismatch"] is False
+    assert d["statuses"]["newton"][1] == ["ok"] + ["violated"] * 5
+
+
+@pytest.mark.parametrize("bad", [NAN, math.inf, -math.inf])
+def test_nonfinite_skipped_coordinate_is_null_or_rejected(monkeypatch, bad):
+    """Each stage: the record stores null; the merge rejects a raw value; a merged file that
+    holds one cannot be compared, whatever its checksum field says."""
+    s, rec = _outside_rec(monkeypatch)
+    monkeypatch.setattr(M, "calibrate", lambda sid, g, **k: M.Calib(
+        sid, g, sim.EffectParams(0.3, -0.3, 1.0), 0.05, {}, M.NUMERICAL_FAILURE, 3, True, (1, 1),
+        {}, {}, {"newton": [], "restart": [[bad, 1.0, bad, "undefined"]]}))
+    out, _rt = g2b.run_calibration_task(s, 0)
+    assert out["skipped"]["restart"] == [[None, 1.0, None, "undefined"]]
+    raw = copy.deepcopy(rec)
+    raw["skipped"]["restart"][0][0] = bad
+    _expect(_with(raw, s), "MALFORMED")
+    m = _merge_cal(_with(rec, s))
+    forged = json.loads(json.dumps(m))
+    forged["cells"][s * g2b.N_G]["skipped"]["restart"][0][0] = bad
+    forged = json.loads(json.dumps(forged))                     # NaN / Infinity literals survive JSON
+    with pytest.raises(ValueError):
+        g2b.compare_calibrations(m, forged)

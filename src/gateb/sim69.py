@@ -551,19 +551,44 @@ N1 Newton: each of the following terminates Newton at the current point and is c
    residual_nonfinite (current residual), jacobian_nonfinite (a finite-difference column),
    lstsq_error (LinAlgError in least squares), step_nonfinite (non-finite step).
 N2 Newton line search: candidates with non-finite residuals are skipped; if the search
-   ends without improvement after skipping one, it is counted as linesearch_nonfinite.
+   ends without improvement after skipping one, it is counted (v2, 2026-12-24) as
+   linesearch_outside_moment if every skipped candidate validly violates the registered
+   moment condition (moment_status VIOLATED), otherwise as linesearch_nonfinite. The
+   skipped candidates of that search are recorded with their status.
 N3 Grid: a point with a non-finite objective is never selected and is counted.
 N4 Grid with no finite point -> NUMERICAL_FAILURE.
 N5 Final classification: a non-finite final residual or exact-null value ->
    NUMERICAL_FAILURE; a solution within tolerance -> FEASIBLE / MOMENT_VIOLATION as
-   registered (numerical events recorded only); no solution and any numerical event in
+   registered (numerical events recorded only); no solution and any deciding event in
    the grid or restart phase -> NUMERICAL_FAILURE; otherwise GRID_INFEASIBLE.
+   linesearch_outside_moment is the only event that does not decide (v2): its candidates
+   could never have been a feasible solution.
    Events in the first Newton are recorded but do not decide the class: the registered
    grid fallback is the procedure that resolves a failed first Newton.
 """
 NEWTON_MAX_ITER = 12                 # §7.2-2 "최대 12회"
 NEWTON_EVENTS = ("residual_nonfinite", "jacobian_nonfinite", "lstsq_error", "step_nonfinite",
-                 "linesearch_nonfinite")
+                 "linesearch_nonfinite", "linesearch_outside_moment")
+NEWTON_DECIDING = tuple(e for e in NEWTON_EVENTS if e != "linesearch_outside_moment")
+NUMERICAL_RULES = "gateb-numerical-rules-N1-N5-v2"
+MOMENT_OK, MOMENT_VIOLATED, MOMENT_UNDEFINED = "ok", "violated", "undefined"
+LOG_LAM_CAP = 700.0                  # exp() stays finite; far above every lam_max
+
+
+def moment_status(mu_b, mu_s, log_lam, rho: float, kappa: float = sim.KAPPA) -> str:
+    """Moment condition of a line-search candidate, with "could not be evaluated" kept
+    apart from an answer (sim.moment_ok alone returns True for a NaN lambda). log_lam above the
+    cap is evaluated at the cap: a_max never decreases with lambda, so a violation there
+    is a violation at the candidate."""
+    try:
+        if not all(math.isfinite(x) for x in (mu_b, mu_s, log_lam)):
+            return MOMENT_UNDEFINED
+        q = sim.EffectParams(mu_b, mu_s, math.exp(min(log_lam, LOG_LAM_CAP)))
+        if not math.isfinite(sim.moment_components(q, rho, kappa)):
+            return MOMENT_UNDEFINED
+        return MOMENT_OK if sim.moment_ok(q, rho, kappa) else MOMENT_VIOLATED
+    except (TypeError, ValueError, ArithmeticError):
+        return MOMENT_UNDEFINED
 
 
 @dataclass
@@ -579,6 +604,7 @@ class Calib:
     chunks: tuple
     numerical: dict = field(default_factory=dict)   # counts of numerical events by phase
     integrity: dict = field(default_factory=dict)   # invalid pilot evaluations / samples
+    skipped: dict = field(default_factory=dict)     # phase -> [mu_b, mu_s, log_lam, status]
 
 
 def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
@@ -620,13 +646,15 @@ def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
 
     num = {f"{ph}_{ev}": 0 for ph in ("newton", "restart") for ev in NEWTON_EVENTS}
     num["grid_nonfinite"] = 0
+    skipped: dict = {"newton": [], "restart": []}      # of the line search that ended Newton
 
     def newton(p0, phase):
         """Registered Newton (§7.2-2). Numerical rule (v6.9 implementation note N1/N2):
         a non-finite finite-difference column, a failed or non-finite least-squares
         step, or a line search that ends without improvement after at least one
         non-finite candidate terminates Newton deterministically at the current
-        point and is counted in `num` under the phase."""
+        point and is counted in `num` under the phase. A candidate whose exp(log lambda)
+        overflows cannot be simulated and is skipped the same way."""
         p = p0
         r, dd = resid(p, 0, nn, phase)
         it = 0
@@ -651,22 +679,35 @@ def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
             if not np.all(np.isfinite(step)):
                 num[f"{phase}_step_nonfinite"] += 1
                 break
-            saw_nonfinite = False
+            skip: list = []
             for k in range(6):
                 damp = 0.5 ** k
-                cand = p
+                x = {n: _getp(p, n) for n in ("mu_b", "mu_s", "log_lam_s")}
                 for j, name in enumerate(free):
-                    cand = _set(cand, name, _getp(p, name) + damp * float(step[j]))
-                rn, dn = resid(cand, 0, nn, phase)
-                if not np.all(np.isfinite(rn)):
-                    saw_nonfinite = True
+                    x[name] = _getp(p, name) + damp * float(step[j])
+                loc = [x["mu_b"], x["mu_s"], x["log_lam_s"]]
+                try:
+                    cand = p
+                    for name in free:
+                        cand = _set(cand, name, x[name])
+                except OverflowError:
+                    skip.append(loc + [moment_status(*loc, rho, kappa)])
                     continue
-                if np.max(np.abs(rn)) < np.max(np.abs(r)):
+                rn, dn = resid(cand, 0, nn, phase)
+                better = np.max(np.abs(rn)) < np.max(np.abs(r))
+                # lambda underflowed to 0: no log lambda to continue from, so an
+                # improving point cannot be accepted and is not silently dropped either
+                if not np.all(np.isfinite(rn)) or (better and cand.lam_s == 0.0):
+                    skip.append(loc + [moment_status(*loc, rho, kappa)])
+                    continue
+                if better:
                     p, r, dd = cand, rn, dn
                     break
             else:
-                if saw_nonfinite:
-                    num[f"{phase}_linesearch_nonfinite"] += 1
+                if skip:
+                    outside = all(c[3] == MOMENT_VIOLATED for c in skip)
+                    num[f"{phase}_linesearch_" + ("outside_moment" if outside else "nonfinite")] += 1
+                    skipped[phase] = skip
                 break
         return p, r, dd, it
 
@@ -677,7 +718,7 @@ def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
         dd = pilot(sim.NULL_PARAMS, 0, nn, "null")
         cls = "FEASIBLE" if finite_map(dd) else NUMERICAL_FAILURE
         return Calib(sid, g, sim.NULL_PARAMS, 0.0, {q: dd[q] for q in nx}, cls, 0, False,
-                     (nn, 0), dict(num), integ)
+                     (nn, 0), dict(num), integ, skipped)
     t0 = time.perf_counter()
     p, r, dd, it = newton(sim.NULL_PARAMS, "newton")
     tm["newton_s"] = time.perf_counter() - t0
@@ -704,7 +745,7 @@ def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
         tm["grid_s"] = time.perf_counter() - t0
         if best is None:                      # N4: no finite grid point -> numerical failure
             return Calib(sid, g, p, float(np.max(np.abs(r))), {q: dd[q] for q in nx},
-                         NUMERICAL_FAILURE, it, False, (nn, ng), dict(num), integ)
+                         NUMERICAL_FAILURE, it, False, (nn, ng), dict(num), integ, skipped)
         t0 = time.perf_counter()
         p, r, dd, it2 = newton(best, "restart")
         tm["restart_s"] = time.perf_counter() - t0
@@ -712,7 +753,7 @@ def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
         restarted = True
     res_max = float(np.max(np.abs(r)))
     fallback_numerical = (num["grid_nonfinite"]
-                          + sum(num[f"restart_{ev}"] for ev in NEWTON_EVENTS)) > 0
+                          + sum(num[f"restart_{ev}"] for ev in NEWTON_DECIDING)) > 0
     if not math.isfinite(res_max) or not finite_map(dd):
         cls = NUMERICAL_FAILURE
     elif res_max <= sim.CALIB_TOLERANCE:
@@ -722,4 +763,4 @@ def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
     else:
         cls = "GRID_INFEASIBLE"
     return Calib(sid, g, p, res_max, {q: dd[q] for q in nx}, cls, it, restarted, (nn, ng),
-                 dict(num), integ)
+                 dict(num), integ, skipped)

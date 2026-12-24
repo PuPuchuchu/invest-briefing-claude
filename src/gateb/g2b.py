@@ -23,6 +23,7 @@ contain no timing or host data; runtime goes to separate runtime summaries.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import hashlib
 import json
 import math
@@ -45,16 +46,21 @@ CLASSES = ("FEASIBLE", "GRID_INFEASIBLE", "MOMENT_VIOLATION", M.NUMERICAL_FAILUR
 EXCLUDING = ("GRID_INFEASIBLE", "MOMENT_VIOLATION")      # §7.2 exclusion categories only
 NUMERICAL_KEYS = tuple(f"{ph}_{ev}" for ph in ("newton", "restart") for ev in M.NEWTON_EVENTS) \
     + ("grid_nonfinite",)
-FALLBACK_NUMERICAL = ("grid_nonfinite",) + tuple(f"restart_{ev}" for ev in M.NEWTON_EVENTS)
-ENV_KEYS = ("numpy", "python", "bitgenerator", "tuple_rule", "runner_image_os",
-            "runner_image_version")
-# Fields that define the random-number and floating-point behaviour of the data
-# generator. Calibration params are only meaningful for the same generator, so stage 1
-# must match the calibration on these exactly (ENV_MISMATCH). The runner image is
-# recorded and compared but not required to match: it changes weekly on GitHub-hosted
-# runners and does not define numpy's generator; requiring it would block stage 1
-# without a statistical reason.
-GENERATOR_ENV_KEYS = ("numpy", "python", "bitgenerator", "tuple_rule")
+FALLBACK_NUMERICAL = ("grid_nonfinite",) + tuple(f"restart_{ev}" for ev in M.NEWTON_DECIDING)
+# Environment policy (R3.5), the same within a stage and across stages:
+# * GENERATOR_ENV_KEYS must be equal everywhere (ENV_MISMATCH): versions, bit generator,
+#   tuple rule, and `probe_event`, the digest of the event decisions of a small fixed
+#   simulation that every job runs. Hosts that decide an event differently never mix.
+# * HOST_ENV_KEYS may differ and are recorded with their distribution: runner images roll
+#   out gradually and the CPU type is not selectable on GitHub-hosted runners.
+#   `probe_float` is the digest of the raw floating-point arrays of the same simulation;
+#   different values show last-digit differences between hosts (expected, reported).
+GENERATOR_ENV_KEYS = ("numpy", "python", "bitgenerator", "tuple_rule", "probe_event")
+IMAGE_KEYS = ("runner_image_os", "runner_image_version")
+CPU_KEYS = ("cpu_model", "cpu_features")
+HOST_ENV_KEYS = IMAGE_KEYS + CPU_KEYS + ("probe_float",)
+ENV_KEYS = GENERATOR_ENV_KEYS + HOST_ENV_KEYS
+CPU_FEATURES = ("SSE42", "AVX", "FMA3", "AVX2", "AVX512F", "AVX512_SKX", "AVX512_ICL")
 # Versioned implementation specification for sample-level numerical integrity. Not part
 # of the v6.9 pre-registration (see 2026-12-21 spec document); recorded in every artifact.
 NUMERIC_SPEC = "gateb-numeric-integrity-v1"
@@ -193,6 +199,9 @@ def run_calibration_task(s: int, g: int, *, newton_windows: int = sim.CALIB_MIN_
            "newton_iters": int(cal.newton_iters), "restarted": bool(cal.restarted),
            "chunks": [int(x) for x in cal.chunks],
            "numerical": {k: int(cal.numerical.get(k, 0)) for k in NUMERICAL_KEYS},
+           "skipped": {ph: [[_fin(v) for v in c[:3]] + [c[3]] for c in cal.skipped.get(ph, [])]
+                       for ph in ("newton", "restart")},
+           "numerical_rules": M.NUMERICAL_RULES,
            "sample_integrity": _integrity_record(cal.integrity),
            "numeric_spec": NUMERIC_SPEC, "provenance": _provenance(),
            "kappa": sim.KAPPA, "env": _env(),
@@ -289,6 +298,24 @@ def _check_cal_structure(rec: dict, sc, g: int, nm: dict) -> None:
     _need(nm["grid_nonfinite"] <= size, "MALFORMED", "grid_nonfinite > grid size")
 
 
+def _check_skipped(rec: dict, g: int, nm: dict) -> None:
+    """Skipped line-search candidates: present exactly when a line search ended Newton, and
+    every moment status and the event name recomputed here, not trusted from the record."""
+    sk = rec.get("skipped")
+    _need(isinstance(sk, dict) and set(sk) == {"newton", "restart"}, "MALFORMED", "skipped")
+    for ph, rows in sk.items():
+        _need(isinstance(rows, list) and len(rows) <= 6 and all(
+            isinstance(c, list) and len(c) == 4
+            and all(v is None or (isinstance(v, float) and math.isfinite(v)) for v in c[:3])
+            for c in rows), "MALFORMED", "skipped candidates")
+        st = [M.moment_status(*c[:3], sim.COMBOS[g][1], sim.KAPPA) for c in rows]
+        _need(st == [c[3] for c in rows], "CLASS_INCONSISTENT", f"{ph}: moment status")
+        outside = bool(st) and all(x == M.MOMENT_VIOLATED for x in st)
+        _need(nm[f"{ph}_linesearch_outside_moment"] == int(outside)
+              and nm[f"{ph}_linesearch_nonfinite"] == int(bool(st) and not outside),
+              "CLASS_INCONSISTENT", f"{ph}: line-search event vs skipped candidates")
+
+
 def _check_cal_flow(rec: dict, sc, nm: dict) -> None:
     """Consistency of a settled (non-NUMERICAL_FAILURE) record with the §7.2 flow:
     no free parameters -> nothing ran; no restart -> first Newton succeeded, so no grid
@@ -315,12 +342,12 @@ def merge_calibration(records: Iterable[dict], *, expected_stat_sha: str,
     """Strict merge of the 228 calibration records (fixed point 1).
 
     Fails closed (MergeError) on: missing / duplicate / foreign cells, provenance
-    mismatch, mixed environments (ENV_MISMATCH), a classification inconsistent with its
-    own residual, restart flag, numerical-event counts or the moment condition
+    mismatch, mixed generator environments (ENV_MISMATCH; hosts may differ), a
+    classification inconsistent with its own residual, skipped line-search candidates, restart flag, numerical-event counts or the moment condition
     (CLASS_INCONSISTENT), and any NUMERICAL_FAILURE cell (the stage stops; a cell is
     never silently excluded from K).
     """
-    seen, envs, numerical_fail, pvs = {}, set(), [], set()
+    seen, numerical_fail, pvs = {}, [], set()
     for rec in records:
         _need(isinstance(rec, dict), "MALFORMED", "record is not an object")
         _need(rec.get("kind") == CAL_KIND and rec.get("schema") == SCHEMA, "MALFORMED", "kind/schema")
@@ -339,12 +366,13 @@ def merge_calibration(records: Iterable[dict], *, expected_stat_sha: str,
         _need(cls in CLASSES, "MALFORMED", "classification")
         _need(rec.get("kappa") == sim.KAPPA, "PROVENANCE", "kappa")
         _check_env(rec.get("env"))
-        envs.add(canonical(rec["env"]))
         nm = rec.get("numerical")
         _need(isinstance(nm, dict) and set(nm) == set(NUMERICAL_KEYS)
               and all(_is_int(nm[k]) and nm[k] >= 0 for k in nm), "MALFORMED", "numerical")
         _check_cal_structure(rec, sc, g, nm)
         _need(rec.get("numeric_spec") == NUMERIC_SPEC, "PROVENANCE", "numeric_spec")
+        _need(rec.get("numerical_rules") == M.NUMERICAL_RULES, "PROVENANCE", "numerical_rules")
+        _check_skipped(rec, g, nm)
         _check_integrity(rec, nm)
         _check_provenance(rec.get("provenance"))
         pvs.add(canonical(rec["provenance"]))
@@ -379,7 +407,8 @@ def merge_calibration(records: Iterable[dict], *, expected_stat_sha: str,
         _need(consistent, "CLASS_INCONSISTENT", f"{s},{g} {cls}")
     missing = [c for c in candidate_cells() if c not in seen]
     _need(not missing, "MISSING_CELL", f"{len(missing)} cells, first {missing[:3]}")
-    _need(len(envs) == 1, "ENV_MISMATCH", f"{len(envs)} environments")
+    envs = [seen[c]["env"] for c in candidate_cells()]
+    gen_env, hosts = _single_generator_env(envs, "calibration cells"), _hosts(envs)
     stage_pv = _stage_provenance(pvs)
     _need(not numerical_fail, "NUMERICAL_FAILURE",
           f"{len(numerical_fail)} cells, first {sorted(numerical_fail)[:3]}; calibration stops")
@@ -390,7 +419,16 @@ def merge_calibration(records: Iterable[dict], *, expected_stat_sha: str,
         "kind": CAL_MERGED_KIND, "schema": SCHEMA, "prereg": C.PREREG_VERSION,
         "stat_modules_sha256": expected_stat_sha, "orchestrator_sha256": expected_orch_sha,
         "newton_windows": newton_windows, "grid_windows": grid_windows, "kappa": sim.KAPPA,
-        "env": json.loads(envs.pop()), "numeric_spec": NUMERIC_SPEC, "provenance": stage_pv,
+        "env": gen_env, "numeric_spec": NUMERIC_SPEC, "provenance": stage_pv,
+        "numerical_rules": M.NUMERICAL_RULES,
+        # cells that are GRID_INFEASIBLE although a restart line search overflowed (rule v2)
+        "outside_moment_cells": [list(c) for c in candidate_cells()
+                                 if seen[c]["numerical"]["restart_linesearch_outside_moment"]],
+        # hosts may differ (report only); cell_hosts: per cell [host index, run_attempt]
+        "hosts": [dict(h, cells=n) for h, n in zip(hosts, _distribution(hosts, envs))],
+        "host_mix": host_mix(hosts),
+        "cell_hosts": [[hosts.index(host_env(seen[c]["env"])), seen[c]["provenance"]["run_attempt"]]
+                       for c in candidate_cells()],
         "integrity_totals": {
             "invalid_evaluations": {ph: sum(seen[c]["sample_integrity"]["invalid_evaluations"][ph]
                                             for c in candidate_cells()) for ph in INTEGRITY_PHASES},
@@ -399,7 +437,7 @@ def merge_calibration(records: Iterable[dict], *, expected_stat_sha: str,
         "cells": [{x: seen[c][x] for x in ("s", "sid", "g", "combo", "targets", "params",
                                           "classification", "residual_max", "exact_null_d",
                                           "newton_iters", "restarted", "chunks", "numerical",
-                                          "sample_integrity")}
+                                          "skipped", "sample_integrity")}
                   for c in candidate_cells()],
         "excluded": [{"s": s, "g": g, "classification": seen[(s, g)]["classification"]}
                      for s, g in excluded],
@@ -407,6 +445,9 @@ def merge_calibration(records: Iterable[dict], *, expected_stat_sha: str,
         "subset_coverage": {",".join(sorted(sub)): n for sub, n in cover.items()},
         "subsets_ok": all(n >= 1 for n in cover.values()),
     }
+    # numerical content only: equal for two runs that agree in every cell. The
+    # calibration sha also covers provenance and hosts, so it identifies one run.
+    body["cells_sha256"] = sha256_of(body["cells"])
     body["calibration_sha256"] = sha256_of(body)
     return body
 
@@ -417,6 +458,97 @@ def verify_calibration(cal: dict) -> None:
     _need(sha256_of(body) == cal.get("calibration_sha256"), "PROVENANCE", "calibration checksum")
     k = [tuple(c) for c in cal["K"]]
     _need(M.k_sha256(k) == cal["k_sha256"], "PROVENANCE", "K checksum")
+
+
+COMPARE_VALUES = ("params", "residual_max", "exact_null_d")
+COMPARE_PATH = ("newton_iters", "restarted", "chunks", "numerical", "sample_integrity")
+
+
+def _cpu_types(cal: dict) -> list:
+    n: dict = {}
+    for h in cal["hosts"]:
+        key = (h["cpu_model"], h["cpu_features"])
+        n[key] = n.get(key, 0) + h["cells"]
+    return [{"cpu_model": m, "cpu_features": f, "cells": c}
+            for (m, f), c in sorted(n.items(), key=lambda t: (str(t[0]), t[1]))]
+
+
+def compare_calibrations(a: dict, b: dict) -> dict:
+    """Cell-by-cell comparison of two complete calibration runs of the same code, on
+    separate levels: values, computation path, classification, membership in K. Applies
+    no tolerance and changes neither file. Verdict = the most serious level that differs."""
+    for c in (a, b):
+        verify_calibration(c)
+    for key in ("prereg", "stat_modules_sha256", "orchestrator_sha256", "numeric_spec",
+                "numerical_rules", "newton_windows", "grid_windows", "kappa"):
+        _need(a[key] == b[key], "PROVENANCE", f"calibrations differ in {key}")
+    check_stage_env(a["env"], b["env"])
+    values, path, classes = [], [], []
+    max_abs = max_rel = 0.0
+    other_cpu = other_float = 0
+    skipped_values, skipped_structure = [], []
+
+    def host(cal, i):
+        return cal["hosts"][cal["cell_hosts"][i][0]]
+    for i, (x, y) in enumerate(zip(a["cells"], b["cells"])):
+        cell = [x["s"], x["g"]]
+        _need(cell == [y["s"], y["g"]], "MALFORMED", "cell order")
+        other_cpu += any(host(a, i)[k] != host(b, i)[k] for k in CPU_KEYS)
+        other_float += host(a, i)["probe_float"] != host(b, i)["probe_float"]
+        u, w = ([c["residual_max"], *(v for f in ("params", "exact_null_d")
+                                      for _k, v in sorted(c[f].items()))] for c in (x, y))
+        d = max((abs(p - q) for p, q in zip(u, w)), default=0.0)
+        rel = max((abs(p - q) / max(abs(p), abs(q)) for p, q in zip(u, w) if p != q), default=0.0)
+        if any(x[f] != y[f] for f in COMPARE_VALUES):
+            values.append({"cell": cell, "max_abs": d, "max_rel": rel})
+            max_abs, max_rel = max(max_abs, d), max(max_rel, rel)
+        # skipped candidates: their number and moment status are path, their coordinates
+        # (often astronomically large) are values
+        st = [{ph: [r[3] for r in c["skipped"][ph]] for ph in c["skipped"]} for c in (x, y)]
+        if st[0] != st[1] or any(x[f] != y[f] for f in COMPARE_PATH):
+            path.append(cell)
+        if st[0] != st[1]:
+            # not the same candidates: described here, coordinates are not paired up
+            skipped_structure.append({
+                "cell": cell, "statuses": {ph: [st[0][ph], st[1][ph]] for ph in st[0]},
+                "candidate_count_mismatch": any(len(st[0][ph]) != len(st[1][ph]) for ph in st[0])})
+        elif x["skipped"] != y["skipped"]:           # same number and statuses in both phases
+            pq = [(p, q) for ph in x["skipped"]
+                  for r, t in zip(x["skipped"][ph], y["skipped"][ph], strict=True)
+                  for p, q in zip(r[:3], t[:3], strict=True) if p != q]
+            # a coordinate is a finite float or null: run_calibration_task stores NaN/Inf as
+            # null, the merge rejects any other value, and a file holding NaN/Inf fails the
+            # checksum step of verify_calibration
+            num = [(p, q) for p, q in pq if p is not None and q is not None]
+            skipped_values.append({
+                "cell": cell, "max_abs": max((abs(p - q) for p, q in num), default=0.0),
+                "max_rel": max((abs(p - q) / max(abs(p), abs(q)) for p, q in num), default=0.0),
+                "null_mismatch": len(num) < len(pq)})     # null on one side only
+        if x["classification"] != y["classification"]:
+            classes.append({"cell": cell, "a": x["classification"], "b": y["classification"]})
+    ka, kb = set(map(tuple, a["K"])), set(map(tuple, b["K"]))
+    k_diff = {"only_a": sorted(map(list, ka - kb)), "only_b": sorted(map(list, kb - ka))}
+    verdict = ("K_DIFFERS" if ka != kb else "CLASSIFICATION_DIFFERS" if classes else
+               "PATH_DIFFERS" if path else "VALUES_DIFFER" if values or skipped_values else "IDENTICAL")
+    near = sorted(([abs(c["residual_max"] - sim.CALIB_TOLERANCE), c["s"], c["g"]]
+                   for c in a["cells"]))[:5]
+    return {"verdict": verdict, "cells": len(a["cells"]),
+            # CPU evidence is measured, not assumed: separate jobs may share a CPU type
+            "cpu_types": [_cpu_types(c) for c in (a, b)],
+            "cells_on_a_different_cpu_type": other_cpu,
+            "cells_with_a_different_float_probe": other_float,
+            "cross_cpu_evidence": other_cpu > 0,
+            # line-search candidates that were never a result: reported apart from max_abs/max_rel
+            "skipped_structure_differs": skipped_structure,
+            "skipped_coordinates_differ": skipped_values,
+            "skipped_max_abs": max((c["max_abs"] for c in skipped_values), default=0.0),
+            "skipped_max_rel": max((c["max_rel"] for c in skipped_values), default=0.0),
+            "values_differ": values, "max_abs": max_abs, "max_rel": max_rel,
+            "path_differs": path, "classification_differs": classes, "K_differs": k_diff,
+            "nearest_to_tolerance_a": [{"distance": d, "cell": [s, g]} for d, s, g in near],
+            "calibration_sha256": [a["calibration_sha256"], b["calibration_sha256"]],
+            "cells_sha256": [a["cells_sha256"], b["cells_sha256"]],
+            "hosts": [a["hosts"], b["hosts"]]}
 
 
 def params_for(cal: dict, s: int, g: int) -> sim.EffectParams:
@@ -433,7 +565,14 @@ def runtime_summary(runtimes: Sequence[dict], max_rss_kb: Sequence[int] = ()) ->
     return {"tasks": len(rows), "total_seconds": sum(sec), "max_seconds": max(sec) if sec else 0,
             "max_cell": max(rows, key=lambda r: r["seconds"]) if rows else None,
             "grid_cells": len(grid), "grid_seconds_total": sum(r["grid_s"] for r in grid),
-            "max_rss_kb": max(max_rss_kb) if max_rss_kb else None, "rows": rows}
+            "max_rss_kb": max(max_rss_kb) if max_rss_kb else None,
+            "jobs_by_host": _jobs_by_host(rows), "rows": rows}
+
+
+def _jobs_by_host(rows: Sequence[dict]) -> list:
+    jobs = {r["job"]: r["host"] for r in rows if "job" in r and "host" in r}
+    n = [canonical(h) for h in jobs.values()]
+    return [dict(json.loads(h), jobs=n.count(h)) for h in sorted(set(n))]
 
 
 # ---------------------------------------------------------------------------
@@ -467,15 +606,92 @@ def _rep_digest(row: tuple) -> str:
     return hashlib.sha256(canonical([md, br, status, list(dec)]).encode()).hexdigest()[:16]
 
 
+@functools.lru_cache(maxsize=1)
+def _numeric_probe() -> tuple:
+    """(probe_event, probe_float) of one fixed pilot chunk (the calibration's own area-5
+    tuple g 7, chunk 0, at fixed parameters) and one fixed least-squares solve. Same
+    functions as the calibration; the values are never used as a result."""
+    import numpy as np
+    rng, buy, sell, t_len, rho, n_lv = M._chunk(7, 0, 0, 100)
+    shocks = sim.draw_shocks(rng, 100, sim.PRE + n_lv)
+    mkt = sim.prices(shocks, buy, sell, rho, sim.EffectParams(0.002, -0.002, 1.3), sim.KAPPA)
+    sm = sim.build_samples(mkt, buy, sell, t_len)
+    ev, fl = hashlib.sha256(), hashlib.sha256()
+    for a in (sm.level, sm.direction, *sim.events(sm)):
+        ev.update(np.ascontiguousarray(a).astype(np.int64).tobytes())
+    n = 3 * (len(sm.excess) // 3)
+    lsq = np.linalg.lstsq(np.reshape(sm.sigma[:n], (-1, 3)), sm.excess[:n:3], rcond=None)[0]
+    for a in (mkt.opens, mkt.closes, mkt.spy_open, mkt.spy_close, sm.excess, sm.mdd, sm.sigma, lsq):
+        fl.update(np.ascontiguousarray(a, dtype=np.float64).tobytes())
+    return ev.hexdigest(), fl.hexdigest()
+
+
+def _cpu_model():
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return None
+
+
+def _cpu_features():
+    """Instruction sets available to numpy's run-time dispatch (None if not readable)."""
+    try:
+        from numpy._core._multiarray_umath import __cpu_features__ as f
+    except ImportError:
+        return None
+    return ",".join(k for k in CPU_FEATURES if f.get(k))
+
+
 def _env() -> dict:
     """Execution environment (§5.2-4). Runner image from the GitHub-hosted runner
     variables ImageOS / ImageVersion; None outside Actions."""
     import platform
     import numpy as np
+    probe_event, probe_float = _numeric_probe()
     return {"numpy": np.__version__, "python": platform.python_version(),
             "bitgenerator": M.BIT_GENERATOR.__name__, "tuple_rule": M.TUPLE_RULE,
+            "probe_event": probe_event, "probe_float": probe_float,
             "runner_image_os": os.environ.get("ImageOS"),
-            "runner_image_version": os.environ.get("ImageVersion")}
+            "runner_image_version": os.environ.get("ImageVersion"),
+            "cpu_model": _cpu_model(), "cpu_features": _cpu_features()}
+
+
+def generator_env(env: dict) -> dict:
+    return {k: env[k] for k in GENERATOR_ENV_KEYS}
+
+
+def host_env(env: dict) -> dict:
+    return {k: env[k] for k in HOST_ENV_KEYS}
+
+
+def _single_generator_env(envs: Sequence[dict], what: str) -> dict | None:
+    """The one generator environment of a stage; ENV_MISMATCH names the differing keys."""
+    if not envs:
+        return None
+    bad = [k for k in GENERATOR_ENV_KEYS if len({e[k] for e in envs}) != 1]
+    _need(not bad, "ENV_MISMATCH", f"{what} ran under different " + ",".join(bad))
+    return generator_env(envs[0])
+
+
+def _hosts(envs: Sequence[dict]) -> list:
+    """Distinct host environments in a fixed order."""
+    return [json.loads(x) for x in sorted({canonical(host_env(e)) for e in envs})]
+
+
+def _distribution(hosts: list, envs: Sequence[dict]) -> list:
+    n = [canonical(host_env(e)) for e in envs]
+    return [n.count(canonical(h)) for h in hosts]
+
+
+def host_mix(hosts: list) -> dict:
+    """What differs between the hosts of a stage (report only)."""
+    return {"runner_images": len({tuple(h[k] for k in IMAGE_KEYS) for h in hosts}),
+            "cpu_types": len({tuple(h[k] for k in CPU_KEYS) for h in hosts}),
+            "float_results": len({h["probe_float"] for h in hosts})}
 
 
 def _file_sha(rel: str):
@@ -519,9 +735,9 @@ def check_stage_env(cal_env: dict, env: dict) -> None:
 def _check_env(env) -> None:
     _need(isinstance(env, dict) and set(env) == set(ENV_KEYS)
           and env.get("tuple_rule") == M.TUPLE_RULE and env.get("bitgenerator") == "PCG64"
-          and all(isinstance(env[k], str) for k in ("numpy", "python"))
-          and all(env[k] is None or isinstance(env[k], str)
-                  for k in ("runner_image_os", "runner_image_version")),
+          and all(isinstance(env[k], str)
+                  for k in ("numpy", "python", "probe_event", "probe_float"))
+          and all(env[k] is None or isinstance(env[k], str) for k in IMAGE_KEYS + CPU_KEYS),
           "PROVENANCE", "env")
 
 
@@ -786,7 +1002,7 @@ def merge_stage1(shards: Iterable[dict], cal: dict, *, expected_stat_sha: str,
                           expected_orch_sha=expected_orch_sha)
     by_cell: dict = {}
     failures, entries = [], []
-    shard_shas, envs, pvs = [], set(), set()
+    shard_shas, envs, pvs = [], [], set()
     for rec in shards:
         if isinstance(rec, dict) and rec.get("kind") == SHARD_FAILURE_KIND:
             # validated like a shard: a malformed or foreign failure is MALFORMED /
@@ -802,7 +1018,7 @@ def merge_stage1(shards: Iterable[dict], cal: dict, *, expected_stat_sha: str,
             by_cell.setdefault((rec["s"], rec["g"]), []).append(rec)
         entries.append((rec["s"], rec["g"], rec["r_from"], rec["r_to"], rec["kind"]))
         shard_shas.append(sha256_of(rec))
-        envs.add(canonical(rec["env"]))
+        envs.append(rec["env"])
         pvs.add(canonical(rec["provenance"]))
     k = [tuple(c) for c in cal["K"]]
     diag = _partition_diagnostics(k, entries, r_range)
@@ -812,9 +1028,10 @@ def merge_stage1(shards: Iterable[dict], cal: dict, *, expected_stat_sha: str,
         {"s": f["s"], "g": f["g"], "r_from": f["r_from"], "r_to": f["r_to"], "r": f["where"]["r"],
          "counts": f["counts"], "first": f["first"]} for f in sorted(
             failures, key=lambda f: (f["s"], f["g"], f["r_from"]))]
-    _need(len(envs) <= 1, "ENV_MISMATCH", "shards ran under different environments", )
-    if envs:
-        check_stage_env(cal["env"], json.loads(next(iter(envs))))
+    gen_env = _single_generator_env(envs + [m["env"] for m in manifests], "shards / jobs")
+    if gen_env:
+        check_stage_env(cal["env"], gen_env)
+    hosts = _hosts(envs + [m["env"] for m in manifests])
     stage_pv = _stage_provenance(pvs)
     diag["manifest_findings"] = manifest_findings(
         manifests, [e[:4] for e in entries if e[4] != SHARD_FAILURE_KIND],
@@ -870,7 +1087,11 @@ def merge_stage1(shards: Iterable[dict], cal: dict, *, expected_stat_sha: str,
             "block_len": block_len, "calibration_sha256": cal["calibration_sha256"],
             "k_sha256": cal["k_sha256"], "K_size": len(k),
             "stat_modules_sha256": expected_stat_sha, "orchestrator_sha256": expected_orch_sha,
-            "env": json.loads(envs.pop()) if shard_shas else None,
+            "env": gen_env,
+            "hosts": [dict(h, shards=n, jobs=j) for h, n, j in zip(
+                hosts, _distribution(hosts, envs),
+                _distribution(hosts, [m["env"] for m in manifests]))],
+            "host_mix": host_mix(hosts), "hosts_calibration": cal["hosts"],
             "env_calibration": cal["env"], "numeric_spec": NUMERIC_SPEC,
             "provenance": stage_pv, "provenance_calibration": cal["provenance"],
             "shards": len(shard_shas), "shard_sha256s": sorted(shard_shas),
@@ -974,6 +1195,10 @@ def _ub(x: int, n: int, conf=C.SIM_CONFIDENCE) -> float:
     return S.clopper_pearson_upper(x, n, conf)
 
 
+def _host_set(hosts: list, keys: Sequence) -> set:
+    return {tuple(h[k] for k in keys) for h in hosts}
+
+
 def report(merged: dict, cal: dict) -> dict:
     verify_calibration(cal)
     verify_merged(merged, cal)
@@ -987,9 +1212,12 @@ def report(merged: dict, cal: dict) -> dict:
            "provenance_calibration": cal["provenance"],
            "provenance_cross_stage": check_cross_stage_provenance(
                merged["provenance"], cal["provenance"], merged["provenance_calibration"]),
-           "runner_image_same_as_calibration": all(
-               merged["env"].get(x) == cal["env"].get(x)
-               for x in ("runner_image_os", "runner_image_version")),
+           "hosts_stage1": merged["hosts"], "hosts_calibration": cal["hosts"],
+           "host_mix_stage1": merged["host_mix"], "host_mix_calibration": cal["host_mix"],
+           "runner_image_same_as_calibration": _host_set(merged["hosts"], IMAGE_KEYS)
+           == _host_set(cal["hosts"], IMAGE_KEYS),
+           "cpu_same_as_calibration": _host_set(merged["hosts"], CPU_KEYS)
+           == _host_set(cal["hosts"], CPU_KEYS),
            "subset_coverage": cal["subset_coverage"], "merged_sha256": merged["merged_sha256"],
            "calibration_sha256": cal["calibration_sha256"],
            "boot_seed_duplicates": merged["boot_seed_duplicates"],
@@ -1063,8 +1291,10 @@ def repro_check(merged: dict, cal: dict, *, b_inner: int = C.SIM_INNER_REPS,
     # not assumed to be numerically irrelevant, it is shown next to the result.
     return {"merged_sha256": merged["merged_sha256"], "cells": out,
             "all_identical": all(c["identical"] for c in out), "env": env,
-            "env_stage1": menv,
+            "env_stage1": menv, "hosts_stage1": merged["hosts"],
             "generator_env_same": all(env.get(k) == menv.get(k) for k in GENERATOR_ENV_KEYS),
-            "runner_image_same": all(env.get(k) == menv.get(k)
-                                     for k in ("runner_image_os", "runner_image_version")),
+            # True only if stage 1 ran entirely on this image / CPU type
+            "runner_image_same": _host_set(merged["hosts"], IMAGE_KEYS)
+            == _host_set([env], IMAGE_KEYS),
+            "cpu_same": _host_set(merged["hosts"], CPU_KEYS) == _host_set([env], CPU_KEYS),
             "provenance": _provenance()}

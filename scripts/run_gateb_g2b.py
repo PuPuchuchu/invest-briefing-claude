@@ -5,6 +5,9 @@
               account's concurrency limit, 228 simultaneous runners are not assumed)
   cal-run    --job J --n-jobs N --out-dir D     -> one file per candidate cell
   cal-merge  --in-dir D --out cal.json --runtime-out rt.json
+  cal-compare --a cal1.json --b cal2.json --out cmp.json
+             (two complete runs: values / path / classification / K; exit 4 if more
+              than the values differ; runs nothing and changes neither file)
   s1-plan    --cal cal.json [--n-jobs 114] [--shard-size 2000]
              (refuses at once if cal.json is not from this code: stat/orchestrator sha)
   s1-run     --cal cal.json --job J --n-jobs N [--shard-size 2000] --out-dir D --confirm STAGE1
@@ -81,7 +84,7 @@ def cmd_cal_run(a):
     tasks = _cal_jobs(a)[1][a.job]
     for s, g in tasks:
         rec, rt = g2b.run_calibration_task(s, g)
-        rt["max_rss_kb_so_far"] = _rss()
+        rt.update(max_rss_kb_so_far=_rss(), job=a.job, host=g2b.host_env(rec["env"]))
         _write(pathlib.Path(a.out_dir) / f"cal_s{s:02d}_g{g:02d}.json", rec)
         _write(pathlib.Path(a.out_dir) / f"rt_s{s:02d}_g{g:02d}.json", rt)
 
@@ -95,6 +98,18 @@ def cmd_cal_merge(a):
     _write(a.runtime_out, g2b.runtime_summary(rts, [r.get("max_rss_kb_so_far", 0) for r in rts]))
     print(f"CALIBRATION K={cal['K_size']} excluded={len(cal['excluded'])} "
           f"subsets_ok={cal['subsets_ok']} sha={cal['calibration_sha256']}")
+
+
+def cmd_cal_compare(a):
+    """Two complete calibration runs: values / path / classification / K. Exit 4 if
+    anything other than the values differs. Neither file is changed."""
+    out = g2b.compare_calibrations(_load(a.a), _load(a.b))
+    _write(a.out, out)
+    print(f"CAL_COMPARE {out['verdict']} values_differ={len(out['values_differ'])} "
+          f"max_rel={out['max_rel']:.3g} skipped_differ={len(out['skipped_coordinates_differ'])} "
+          f"skipped_max_rel={out['skipped_max_rel']:.3g} other_cpu={out['cells_on_a_different_cpu_type']}")
+    if out["verdict"] not in ("IDENTICAL", "VALUES_DIFFER"):
+        raise SystemExit(4)
 
 
 def _s1_jobs(a, cal):
@@ -204,6 +219,9 @@ def main(argv=None) -> int:
     p = sub.add_parser("cal-merge")
     p.add_argument("--in-dir", required=True); p.add_argument("--out", required=True)
     p.add_argument("--runtime-out", required=True)
+    p = sub.add_parser("cal-compare")
+    p.add_argument("--a", required=True); p.add_argument("--b", required=True)
+    p.add_argument("--out", required=True)
     for name in ("s1-plan", "s1-run"):
         p = sub.add_parser(name)
         p.add_argument("--cal", required=True)
@@ -223,6 +241,7 @@ def main(argv=None) -> int:
     p.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     fn = {"cal-plan": cmd_cal_plan, "cal-run": cmd_cal_run, "cal-merge": cmd_cal_merge,
+          "cal-compare": cmd_cal_compare,
           "s1-plan": cmd_s1_plan, "s1-run": cmd_s1_run, "s1-merge": cmd_s1_merge,
           "select": cmd_select, "repro": cmd_repro}[a.cmd]
     try:
