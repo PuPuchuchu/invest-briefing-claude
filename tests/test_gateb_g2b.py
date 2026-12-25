@@ -41,6 +41,11 @@ SI0 = {"invalid_evaluations": {ph: 0 for ph in g2b.INTEGRITY_PHASES},
        "invalid_samples": {t: 0 for t in M.INTEGRITY_TYPES}, "first": None}
 
 
+def undefined(*_a, **_k):
+    """Stands in for pilot_d_log: the skipped candidate has no value from log returns either."""
+    return {q: float("nan") for q in C.QUESTIONS}
+
+
 # ---------------------------------------------------------------------------
 # fabricated calibration
 
@@ -717,6 +722,7 @@ def test_env_records_runner_image(monkeypatch):
 def _patch(monkeypatch, fn):
     monkeypatch.setattr(M, "chunk_count", lambda *a, **k: 1)
     monkeypatch.setattr(M, "pilot_d", lambda g, v, n, p, size=100, kappa=sim.KAPPA, integrity=None: fn(v, p))
+    monkeypatch.setattr(M, "pilot_d_log", undefined)
 
 
 def _d(x):
@@ -843,9 +849,10 @@ def test_nonfinite_step_is_counted_under_its_own_name(monkeypatch):
 def test_event_names_cover_every_newton_exit():
     assert set(g2b.NUMERICAL_KEYS) == {f"{ph}_{ev}" for ph in ("newton", "restart")
                                        for ev in M.NEWTON_EVENTS} | {"grid_nonfinite"}
-    assert len(g2b.NUMERICAL_KEYS) == 13
+    assert len(g2b.NUMERICAL_KEYS) == 15
     assert set(g2b.FALLBACK_NUMERICAL) == {"grid_nonfinite"} | {
-        f"restart_{ev}" for ev in M.NEWTON_EVENTS if ev != "linesearch_outside_moment"}
+        f"restart_{ev}" for ev in M.NEWTON_EVENTS
+        if ev not in ("linesearch_outside_moment", "linesearch_not_better")}
 
 
 @pytest.mark.parametrize("key,value", [("numpy", "0.0.0-other"), ("python", "0.0.0-other"),
@@ -2192,7 +2199,7 @@ def test_moment_status_failed_evaluation_is_undefined(monkeypatch):
         assert M.moment_status(0.0, 0.0, 190.0, RHO0) == M.MOMENT_UNDEFINED
 
 
-def _restart_search(monkeypatch, step, bad=lambda p: True, good=None):
+def _restart_search(monkeypatch, step, bad=lambda p: True, good=None, log_space=undefined):
     """S7b/g0 with synthetic pilots: first Newton and restart both reach a line search with
     the given full step; `bad` candidates are non-finite, others do not improve."""
     monkeypatch.setattr(M, "chunk_count", lambda *a, **k: 1)
@@ -2208,6 +2215,7 @@ def _restart_search(monkeypatch, step, bad=lambda p: True, good=None):
         x = NAN if not near and bad(p) else 0.25
         return {q: x for q in C.QUESTIONS}
     monkeypatch.setattr(M, "pilot_d", pilot)
+    monkeypatch.setattr(M, "pilot_d_log", log_space)
     monkeypatch.setattr(M.np.linalg, "lstsq",
                         lambda a, b, rcond=None: (np.array(step, dtype=float), None, 3, None))
     return M.calibrate("S7b", 0), calls
@@ -2414,3 +2422,388 @@ def test_nonfinite_skipped_coordinate_is_null_or_rejected(monkeypatch, bad):
     forged = json.loads(json.dumps(forged))                     # NaN / Infinity literals survive JSON
     with pytest.raises(ValueError):
         g2b.compare_calibrations(m, forged)
+
+
+# ---------------------------------------------------------------------------
+# Numerical rules v3 (N2): in the restart, a skipped candidate that satisfies the moment
+# condition is compared with the current point on the same draws, from log returns
+
+def _draws(g, k=1, c=0):
+    rng, buy, sell, t_len, rho, n_lv = M._chunk(g, 0, c, k)
+    return sim.draw_shocks(rng, k, sim.PRE + n_lv), buy, sell, t_len, rho
+
+
+def _decimal_events(shocks, buy, sell, t_len, rho, params):
+    """Independent reference: §2.3-§3.1 written out with 60-digit prices, sample by sample."""
+    import decimal as D
+    g, h = sim.log_steps(shocks, buy, sell, rho, params)
+    mkt, sm = M.price_samples(shocks, buy, sell, t_len, rho, sim.NULL_PARAMS)   # sample list, SPY
+    paths, rows = {}, []
+    with D.localcontext(D.Context(prec=60, Emax=10 ** 8, Emin=-10 ** 8)):
+        half, hold = D.Decimal("0.005"), C.HOLD_DAYS
+        for d, i, s in zip(sm.dataset.tolist(), sm.stock.tolist(), sm.session.tolist()):
+            if (d, i) not in paths:
+                c, os, cs = D.Decimal(1), [], []
+                for a, b in zip(g[d, i].tolist(), h[d, i].tolist()):
+                    os.append(c * D.Decimal(a).exp())
+                    c = os[-1] * D.Decimal(b).exp()
+                    cs.append(c)
+                paths[d, i] = (os, cs)
+            os, cs = paths[d, i]
+            e = s + 1 + sim.PRE
+            top, mdd, win = os[e], D.Decimal(0), cs[e:e + hold]
+            for v in win:
+                top = max(top, v)
+                mdd = max(mdd, 1 - v / top)
+            x = win[-1] / os[e] - D.Decimal(float(mkt.spy_close[d, e + hold - 1])) \
+                / D.Decimal(float(mkt.spy_open[d, e]))
+            q = [cs[j] / cs[j - 1] - 1 for j in range(e - C.VOL_WINDOW, e)]    # 252 returns to S
+            mean = sum(q) / len(q)
+            sig = (sum((z - mean) ** 2 for z in q) / (len(q) - 1) * 252).sqrt()
+            ok = D.Decimal("0.05") <= sig <= 3
+            rows.append((x > half, x < -half, ok and mdd >= sig * (D.Decimal(hold) / 252).sqrt(), ok))
+    return [np.array(c) for c in zip(*rows)]
+
+
+RUN_A = {"S5a": (6.123147123153251, -0.010714720209363945, math.exp(1.1765517473304328)),
+         "S5b": (4.853241485823218, -0.268629855963545, math.exp(-24.8475332291695)),
+         "S7b": (-17.126345634417852, 17.0062724843031, math.exp(-334.77408457975025))}
+
+
+@pytest.mark.parametrize("p", [
+    (0.004, -0.003, 1.5), *RUN_A.values(),              # an ordinary point; skipped in run A
+    (60.0, -60.0, 1.0), (-900.0, 900.0, 0.5)])          # both caps in use
+def test_log_samples_equal_a_high_precision_reference(p):
+    a = _draws(0)
+    _m, sm = M.log_samples(*a, sim.EffectParams(*p))
+    assert all(np.isfinite(x).all() for x in (sm.excess, sm.mdd, sm.sigma)) and len(sm.level) > 300
+    for got, want in zip(sim.events(sm), _decimal_events(*a, sim.EffectParams(*p))):
+        assert np.array_equal(got, want)
+
+
+@pytest.mark.parametrize("g", [0, 7, 10])
+def test_log_samples_equal_price_samples_where_prices_are_finite(g):
+    a = _draws(g, 4)
+    for p in ((0.0, 0.0, 1.0), (0.3, -0.3, 1.4), (-0.3, 0.3, 20.0), (3.6, -0.009, 3.3)):
+        q = sim.EffectParams(*p)
+        mk, x = M.price_samples(*a, q)
+        _m, y = M.log_samples(*a, q)
+        assert not any(M.integrity_counts(mk, x)[0].values())
+        assert all(np.array_equal(u, v) for u, v in zip(sim.events(x), sim.events(y)))
+        assert all(np.array_equal(getattr(x, f), getattr(y, f))
+                   for f in ("dataset", "stock", "direction", "session", "entry", "level", "other_level"))
+        assert M.pilot_d(g, 0, 2, q, size=4) == M.pilot_d_log(g, 0, 2, q, size=4)
+
+
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+def test_run_a_candidate_overflows_as_price_but_not_as_log_return():
+    q, found = sim.EffectParams(*RUN_A["S7b"]), {}
+    assert all(math.isnan(v) for v in M.pilot_d(2, 0, 1, q, size=10, integrity=found).values())
+    assert found["price_nonfinite"] + found["price_nonpositive"] > 0
+    d = M.pilot_d_log(2, 0, 1, q, size=10)
+    assert all(math.isfinite(v) for v in d.values()) and max(abs(d[k] - 0.3) for k in d) > 0.4
+
+
+def test_log_space_sigma_cap_needs_a_window_reaching_before_the_effect():
+    sh, buy, sell, _t, rho = _draws(0)
+    with pytest.raises(ValueError):
+        M.log_samples(sh, buy, sell, C.VOL_WINDOW + 2, rho, sim.NULL_PARAMS)
+
+
+def test_empty_group_is_a_nonfinite_evaluation_not_a_crash(monkeypatch):
+    real = sim.events
+    monkeypatch.setattr(sim, "events", lambda sm: (*real(sm)[:3], np.zeros(len(sm.level), bool)))
+    assert all(math.isnan(v) for v in M.pilot_d(7, 0, 1, sim.NULL_PARAMS, size=3).values())
+
+
+def _logged(value, calls=None):
+    """pilot_d_log with the same d_k = value for every question (target 0.3, current 0.25)."""
+    def f(g, v, n, p, size=100, kappa=sim.KAPPA):
+        if calls is not None:
+            calls.append(p)
+        return {q: value for q in C.QUESTIONS}
+    return f
+
+
+INSIDE = [15.0, -15.0, 60.0]       # the full step violates the moment condition, 60/32 = 1.9 does not
+
+
+def test_candidates_shown_not_better_do_not_decide(monkeypatch):
+    calls = []
+    c, plain = _restart_search(monkeypatch, INSIDE, log_space=_logged(0.0, calls))
+    assert c.classification == "GRID_INFEASIBLE" and c.restarted
+    assert {k for k, v in c.numerical.items() if v} == {"newton_linesearch_nonfinite",
+                                                       "restart_linesearch_not_better"}
+    rows = c.skipped["restart"]
+    assert len(rows) == 6 and {x[3] for x in rows} == {"violated", "not_better"}
+    assert all(x[4:] == ([0.3] if x[3] == "not_better" else []) for x in rows)
+    # evaluated: exactly the candidates inside the moment condition, in the restart only
+    assert len(calls) == sum(x[3] == "not_better" for x in rows) >= 1
+    assert all(sim.moment_ok(p, RHO0) and abs(p.mu_b - 0.3) > 0.01 for p in calls)
+    assert {x[3] for x in c.skipped["newton"]} == {"violated", "ok"}
+    # the path of the calibration does not depend on the comparison
+    d, seen = _restart_search(monkeypatch, INSIDE, log_space=undefined)
+    assert seen == plain and d.params == c.params and d.residual_max == c.residual_max
+    assert d.classification == M.NUMERICAL_FAILURE
+
+
+def test_better_candidate_is_never_taken_and_still_stops(monkeypatch):
+    c, _ = _restart_search(monkeypatch, INSIDE, log_space=_logged(0.3))        # hits the target
+    assert c.classification == M.NUMERICAL_FAILURE
+    assert c.params == sim.EffectParams(0.3, -0.3, 1.0) and c.residual_max == pytest.approx(0.05)
+    assert c.numerical["restart_linesearch_nonfinite"] == 1
+    assert c.numerical["restart_linesearch_not_better"] == 0
+    assert [x[4] for x in c.skipped["restart"] if x[3] == "better"] and all(
+        x[4] == 0.0 for x in c.skipped["restart"] if x[3] == "better")
+
+
+@pytest.mark.parametrize("value,label", [(0.25, "not_better"), (0.3 + (0.3 - 0.25), "not_better"),
+                                         (0.2500001, "better")])
+def test_comparison_is_the_registered_strict_improvement(monkeypatch, value, label):
+    """Current residual is 0.3 - 0.25; the search accepts only a strictly smaller one."""
+    c, _ = _restart_search(monkeypatch, INSIDE, log_space=_logged(value))
+    assert {x[3] for x in c.skipped["restart"]} == {"violated", label}
+
+
+@pytest.mark.parametrize("bad", [NAN, math.inf])
+def test_no_value_from_log_returns_keeps_numerical_failure(monkeypatch, bad):
+    c, _ = _restart_search(monkeypatch, INSIDE, log_space=_logged(bad))
+    assert c.classification == M.NUMERICAL_FAILURE
+    assert {x[3] for x in c.skipped["restart"]} == {"violated", "ok"}
+    assert all(len(x) == 4 for x in c.skipped["restart"])
+
+
+def test_violated_or_undefined_candidates_are_not_compared(monkeypatch):
+    calls = []
+    with monkeypatch.context() as m:
+        c, _ = _restart_search(m, [15.0, -15.0, 192.0], log_space=_logged(0.0, calls))
+        assert c.numerical["restart_linesearch_outside_moment"] == 1 and calls == []
+    monkeypatch.setattr(sim, "moment_components", lambda *a, **k: NAN)
+    c, _ = _restart_search(monkeypatch, [15.0, -15.0, 192.0], log_space=_logged(0.0, calls))
+    assert c.classification == M.NUMERICAL_FAILURE and calls == []
+
+
+def test_other_events_still_decide_next_to_not_better(monkeypatch):
+    _restart_search(monkeypatch, INSIDE, log_space=_logged(0.0))
+    inner = M.pilot_d
+    monkeypatch.setattr(M, "grids", lambda t, rho: {"mu_b": (0.3,), "mu_s": (-0.3, -0.2),
+                                                    "log_lam_s": (0.0,)})
+    monkeypatch.setattr(M, "pilot_d", lambda g, v, n, p, *a, **k: {q: NAN for q in C.QUESTIONS}
+                        if v == 1 and p.mu_s == -0.2 else inner(g, v, n, p, *a, **k))
+    c = M.calibrate("S7b", 0)
+    assert c.numerical["restart_linesearch_not_better"] == 1 and c.numerical["grid_nonfinite"] == 1
+    assert c.classification == M.NUMERICAL_FAILURE
+
+
+def test_linesearch_event_names():
+    f = M.linesearch_event
+    assert f(["violated"] * 2) == "linesearch_outside_moment"
+    assert f(["violated", "not_better"]) == f(["not_better"]) == "linesearch_not_better"
+    for s in ("ok", "undefined", "better"):
+        assert f([s]) == f(["violated", s]) == f(["not_better", s]) == "linesearch_nonfinite"
+
+
+def _not_better_rec(monkeypatch, value=0.0):
+    with monkeypatch.context() as m:
+        _restart_search(m, INSIDE, log_space=_logged(value))
+        s7b = next(i for i, sc in enumerate(sim.SCENARIOS) if sc.sid == "S7b")
+        rec, _rt = g2b.run_calibration_task(s7b, 0)
+    rec.update(env=dict(ENV), provenance=dict(PV0))
+    return s7b, rec
+
+
+def test_not_better_record_merges_and_is_listed(monkeypatch, no_reverify):
+    s, rec = _not_better_rec(monkeypatch)
+    m = _merge_cal(_with(rec, s))
+    assert m["not_better_cells"] == [[s, 0]] and m["outside_moment_cells"] == []
+    assert [s, 0] not in m["K"] and m["cells"][s * g2b.N_G]["skipped"] == rec["skipped"]
+    s, rec = _not_better_rec(monkeypatch, 0.3)                    # a better candidate
+    _expect(_with(rec, s), "NUMERICAL_FAILURE")
+
+
+@pytest.fixture
+def no_reverify(monkeypatch):
+    """The records below come from synthetic pilots, so there is nothing to simulate again."""
+    monkeypatch.setattr(g2b, "reverify_not_better", lambda *a: None)
+
+
+def _nb(r):
+    return next(c for c in r["skipped"]["restart"] if c[3] == "not_better")
+
+
+@pytest.mark.parametrize("edit,code", [
+    (lambda r: _nb(r).__setitem__(4, 0.01), "CLASS_INCONSISTENT"),           # below the current one
+    (lambda r: _nb(r).__setitem__(3, "better"), "CLASS_INCONSISTENT"),
+    (lambda r: r.update(residual_max=0.31), "CLASS_INCONSISTENT"),
+    (lambda r: r.update(residual_max=None), "CLASS_INCONSISTENT"),
+    (lambda r: _nb(r).__setitem__(2, 192.0), "CLASS_INCONSISTENT"),          # violates the moment
+    (lambda r: _nb(r).__setitem__(0, None), "CLASS_INCONSISTENT"),
+    # a consistent claim, but in the first Newton, where no comparison is made
+    (lambda r: (r["skipped"]["newton"].__setitem__(5, list(_nb(r))),
+                r["numerical"].update(newton_linesearch_nonfinite=0, newton_linesearch_not_better=1)),
+     "CLASS_INCONSISTENT"),
+    (lambda r: r["numerical"].update(restart_linesearch_not_better=0), "CLASS_INCONSISTENT"),
+    (lambda r: r["numerical"].update(restart_linesearch_not_better=0,
+                                     restart_linesearch_outside_moment=1), "CLASS_INCONSISTENT"),
+    (lambda r: _nb(r).pop(), "MALFORMED"),
+    (lambda r: _nb(r).append(0.3), "MALFORMED"),
+    (lambda r: _nb(r).__setitem__(4, None), "MALFORMED"),
+    (lambda r: _nb(r).__setitem__(4, 1), "MALFORMED"),
+    (lambda r: _nb(r).__setitem__(4, NAN), "MALFORMED"),
+    (lambda r: r["skipped"]["restart"][0].append(0.3), "MALFORMED"),         # a violated row
+    (lambda r: r.update(numerical_rules="gateb-numerical-rules-N1-N5-v2"), "PROVENANCE"),
+])
+def test_merge_recomputes_the_not_better_claim(monkeypatch, no_reverify, edit, code):
+    s, rec = _not_better_rec(monkeypatch)
+    rec = copy.deepcopy(rec)
+    edit(rec)
+    _expect(_with(rec, s), code)
+
+
+def test_compare_not_better_residual_is_a_value_and_label_is_path(monkeypatch, no_reverify):
+    s, rec = _not_better_rec(monkeypatch)
+    a = _merge_cal(_with(rec, s))
+    x = copy.deepcopy(rec)
+    _nb(x)[4] += 0.25
+    out = g2b.compare_calibrations(a, _merge_cal(_with(x, s)))
+    assert out["verdict"] == "VALUES_DIFFER" and out["skipped_max_abs"] == pytest.approx(0.25)
+    s, y = _outside_rec(monkeypatch)
+    out = g2b.compare_calibrations(a, _merge_cal(_with(y, s)))
+    assert out["verdict"] == "PATH_DIFFERS" and out["path_differs"] == [[s, 0]]
+
+
+# --- R3.7r2: caps, bound before the effect, and re-simulation at the merge ----
+
+Z_MAX = sim.LAPLACE_SCALE * 53 * math.log(2)          # smallest log argument is 2^-53, see below
+
+
+def test_day_cap_proof_constants():
+    z = Z_MAX
+    day = 2 * max(sim.STOCK_VOLS) / math.sqrt(252) * z            # sqrt(a) + sqrt(1-a) <= sqrt(2), twice
+    assert day < M.PRE_EFFECT_MAX
+    need = math.expm1(M.PRE_EFFECT_MAX) + float(C.VOL_MAX) / math.sqrt(252 / 502)
+    assert math.log1p(need) < 2.66 < M.LOG_DAY_CAP
+    assert max(t for t, _r, _d in sim.COMBOS) - 2 < C.VOL_WINDOW <= sim.PRE
+    spy = 20 * math.sqrt(2) * sim.SPY_VOL / math.sqrt(252) * z
+    assert spy + 1 < M.LOG_HOLD_CAP < math.log(np.finfo(float).max)
+
+
+def test_laplace_draw_is_the_formula_the_bound_uses():
+    a, b = (np.random.Generator(M.BIT_GENERATOR(3)) for _ in range(2))
+    u, k = b.random(200_000), sim.LAPLACE_SCALE
+    f = np.where(u >= 0.5, -k * np.log(2.0 - u - u), k * np.log(u + u))
+    assert u.min() > 0
+    assert np.allclose(a.laplace(0.0, k, 200_000), f, rtol=0, atol=1e-14)
+    assert np.array_equal(u * 2.0 ** 53, np.floor(u * 2.0 ** 53))
+
+
+def _rng_from(first):
+    """The registered bit generator, set so that its next 64-bit output is `first`
+    (below 2^58, or 2^64 - 1): PCG64 steps its state, then returns high xor low, rotated."""
+    b = M.BIT_GENERATOR(1)
+    s, w = b.state, 1 << 128
+    s["state"]["state"] = (first - s["state"]["inc"]) * pow(0x2360ED051FC65DA44385DF649FCCF645, -1, w) % w
+    b.state = s
+    return np.random.Generator(b)
+
+
+@pytest.mark.parametrize("raw,u,z", [
+    (1 << 11, 2.0 ** -53, -sim.LAPLACE_SCALE * 52 * math.log(2)),       # U + U = 2^-52
+    (2 ** 64 - 1, 1 - 2.0 ** -53, Z_MAX)])                              # 2.0 - U - U = 2^-53
+def test_extreme_uniforms_give_the_extreme_laplace_draws(raw, u, z):
+    assert _rng_from(raw).random() == u
+    assert _rng_from(raw).laplace(0.0, sim.LAPLACE_SCALE) == pytest.approx(z, rel=1e-15)
+
+
+def test_zero_uniform_is_drawn_again():
+    assert _rng_from(0).random() == 0.0
+    skipped = _rng_from(0)
+    skipped.random()
+    want = skipped.laplace(0.0, sim.LAPLACE_SCALE, 1000)
+    assert np.array_equal(_rng_from(0).laplace(0.0, sim.LAPLACE_SCALE, 1000), want)
+    assert np.abs(want).max() <= Z_MAX
+
+
+def test_largest_draws_together_stay_below_the_pre_effect_bound():
+    """All four draws of every session at their extreme, through the real return formula."""
+    sh, buy, sell, _t, _r = _draws(0)
+    sh = sim.Shocks(*(np.full_like(x, Z_MAX) for x in (sh.fg, sh.fh, sh.eg, sh.eh)))
+    def peak(rho, kappa):
+        return np.max(np.add(*sim.log_steps(sh, buy, sell, rho, sim.NULL_PARAMS, kappa)))
+    assert max(peak(r, sim.KAPPA) for r in {r for _t, r, _d in sim.COMBOS}) < 2.24
+    assert 2.29 < peak(0.5, 0.5) < M.PRE_EFFECT_MAX                 # the worst rho and kappa
+
+
+def _sigma_exact(q):
+    from fractions import Fraction as F
+    q = [F(float(x)) for x in q]
+    m = sum(q) / len(q)
+    return sum((x - m) ** 2 for x in q) / (len(q) - 1) * 252      # sigma^2
+
+
+@pytest.mark.parametrize("effect_days", [1, 2, 126, 247, 248])
+@pytest.mark.parametrize("day", [2.66, np.nextafter(50.0, 0), 50.0, np.nextafter(50.0, 99), 350.0])
+def test_sigma_bound_worst_case_and_rounding(effect_days, day):
+    """Worst window: the other returns sit at the bound. Float sigma vs exact rationals."""
+    q = np.full(sim.PRE + 20, math.expm1(M.PRE_EFFECT_MAX))
+    q[C.VOL_WINDOW - effect_days:C.VOL_WINDOW] = math.expm1(min(day, M.LOG_DAY_CAP))
+    z = np.zeros(1, dtype=int)
+    got = float(sim.sigma_of_returns(q[None, None], z + C.VOL_WINDOW - sim.PRE, z, z)[0])
+    exact = _sigma_exact(q[:C.VOL_WINDOW])
+    assert exact > 9 and got > 3
+    assert abs(got * got / float(exact) - 1) < 1e-9
+
+
+def test_events_do_not_depend_on_the_caps(monkeypatch):
+    a = _draws(0, 2)
+    for p in [*RUN_A.values(), (2.5, 2.5, 1.0), (2.62, -2.62, 20.0), (35.0, 35.0, 1.0), (50.0, -50.0, 1.0)]:
+        out = []
+        for day, hold in ((2.66, 8.0), (50.0, 700.0), (350.0, 709.0)):
+            monkeypatch.setattr(M, "LOG_DAY_CAP", day)
+            monkeypatch.setattr(M, "LOG_HOLD_CAP", hold)
+            out.append(sim.events(M.log_samples(*a, sim.EffectParams(*p))[1]))
+        assert all(np.array_equal(x, y) for o in out[1:] for x, y in zip(out[0], o))
+
+
+@pytest.mark.parametrize("bad", [2.3001, NAN])
+def test_pre_effect_bound_is_enforced(monkeypatch, bad):
+    real = sim.log_steps
+    def f(*a, **k):
+        g, h = real(*a, **k)
+        h[0, 0, sim.PRE], g[0, 0, sim.PRE] = bad, 0.0
+        return g, h
+    a = _draws(0)
+    monkeypatch.setattr(sim, "log_steps", f)
+    with pytest.raises(S.InvariantViolation):
+        M.log_samples(*a, sim.NULL_PARAMS)
+
+
+def _reverify_case(monkeypatch):
+    """A consistent S7b/g0 record whose residuals the (small) pilots really return."""
+    monkeypatch.setattr(M, "chunk_count", lambda *a, **k: 1)
+    monkeypatch.setattr(M, "pilot_d", lambda g, v, n, p, *a, **k: {q: 0.25 for q in C.QUESTIONS})
+    monkeypatch.setattr(M, "pilot_d_log", lambda g, v, n, p, *a, **k: {q: 0.01 * p.mu_b for q in C.QUESTIONS})
+    s = 14
+    r = cal_record(s, 0, "GRID_INFEASIBLE")
+    r.update(params={"mu_b": 0.3, "mu_s": -0.3, "lam_s": 1.0}, residual_max=abs(0.25 - 0.3), chunks=[1, 1])
+    r["skipped"]["restart"] = [[6.0, 1.0, 0.5, "not_better", abs(0.01 * 6.0 - 0.3)]]
+    r["numerical"]["restart_linesearch_not_better"] = 1
+    return s, r
+
+
+def test_merge_simulates_not_better_again(monkeypatch):
+    s, r = _reverify_case(monkeypatch)
+    assert _merge_cal(_with(r, s))["not_better_cells"] == [[s, 0]]
+
+
+@pytest.mark.parametrize("edit", [
+    lambda r: r["skipped"]["restart"][0].__setitem__(4, 0.9),           # consistent label, false value
+    lambda r: r["skipped"]["restart"][0].__setitem__(4, float(np.nextafter(r["skipped"]["restart"][0][4], 1))),
+    lambda r: r["skipped"]["restart"][0].__setitem__(0, 29.0),          # really better: 0.29 vs 0.3
+    lambda r: r.update(residual_max=0.02),                               # false current residual
+    lambda r: r.update(chunks=[2, 1]),
+])
+def test_consistent_forgery_is_caught_by_the_simulation(monkeypatch, edit):
+    s, r = _reverify_case(monkeypatch)
+    edit(r)
+    _expect(_with(r, s), "NOT_BETTER_REVERIFY")

@@ -156,10 +156,9 @@ class Market:
     spy_close: np.ndarray   # (k, n)
 
 
-def prices(shocks: Shocks, buy: np.ndarray, sell: np.ndarray, rho: float,
-           params: EffectParams, kappa: float = KAPPA) -> Market:
-    """O_t = C_{t−1}·e^{g_t}, C_t = O_t·e^{h_t}; effects only on h_t for t ≥ 1 (§7.2)."""
-    k, n = shocks.fg.shape
+def log_steps(shocks: Shocks, buy: np.ndarray, sell: np.ndarray, rho: float,
+              params: EffectParams, kappa: float = KAPPA) -> tuple:
+    """Daily log returns (g overnight, h intraday); effects only on h_t for t ≥ 1 (§7.2)."""
     u = (np.asarray(STOCK_VOLS) / math.sqrt(252.0))[None, :, None]
     sr, sq = math.sqrt(rho), math.sqrt(1.0 - rho)
     g = u * math.sqrt(kappa) * (sr * shocks.fg[:, None, :] + sq * shocks.eg)
@@ -176,6 +175,13 @@ def prices(shocks: Shocks, buy: np.ndarray, sell: np.ndarray, rho: float,
     h = m + lam * z
     g[:, :, 0] = 0.0
     h[:, :, 0] = 0.0
+    return g, h
+
+
+def prices(shocks: Shocks, buy: np.ndarray, sell: np.ndarray, rho: float,
+           params: EffectParams, kappa: float = KAPPA) -> Market:
+    """O_t = C_{t−1}·e^{g_t}, C_t = O_t·e^{h_t} (§7.1)."""
+    g, h = log_steps(shocks, buy, sell, rho, params, kappa)
     logc = np.cumsum(g + h, axis=2)
     closes = np.exp(logc)
     opens = np.empty_like(closes)
@@ -223,7 +229,12 @@ def signal_mask(levels: np.ndarray, t_len: int) -> np.ndarray:
 def rolling_sigma(closes: np.ndarray, sessions: np.ndarray, stock: np.ndarray,
                   dataset: np.ndarray) -> np.ndarray:
     """σ over the 252 close-to-close simple returns ending at S, ×√252 (§3.1)."""
-    q = closes[..., 1:] / closes[..., :-1] - 1.0           # q at index j ↔ array j+1
+    return sigma_of_returns(closes[..., 1:] / closes[..., :-1] - 1.0, sessions, stock, dataset)
+
+
+def sigma_of_returns(q: np.ndarray, sessions: np.ndarray, stock: np.ndarray,
+                     dataset: np.ndarray) -> np.ndarray:
+    """rolling_sigma from the simple returns themselves; q at index j ↔ array index j+1."""
     c1 = np.concatenate([np.zeros(q.shape[:-1] + (1,)), np.cumsum(q, axis=-1)], axis=-1)
     c2 = np.concatenate([np.zeros(q.shape[:-1] + (1,)), np.cumsum(q * q, axis=-1)], axis=-1)
     w = C.VOL_WINDOW

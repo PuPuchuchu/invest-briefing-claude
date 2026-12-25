@@ -497,17 +497,79 @@ def chunk_count(g: int, v: int, target: int, size: int = 100, max_chunks: int = 
     raise RuntimeError("target windows not reached")
 
 
+LOG_DAY_CAP = 50.0       # one-day log return, for sigma only
+LOG_HOLD_CAP = 700.0     # log return of the 20-session holding window
+PRE_EFFECT_MAX = 2.30    # bound of a one-day log return before the effect starts
+
+
+def price_samples(shocks, buy, sell, t_len, rho, params, kappa=sim.KAPPA) -> tuple:
+    """(market, samples) from price levels: the only path used for stage 1, stage 2 and every
+    point the calibration can move to."""
+    mkt = sim.prices(shocks, buy, sell, rho, params, kappa)
+    return mkt, sim.build_samples(mkt, buy, sell, t_len)
+
+
+def log_samples(shocks, buy, sell, t_len, rho, params, kappa=sim.KAPPA) -> tuple:
+    """The same samples and definitions (§2.3-§2.4, §3.1) without any price level.
+
+    A price level is exp of a sum over the whole path and overflows for a large daily drift,
+    although every outcome depends only on ratios inside one window. Here the holding path
+    is log(V_t / o_E), summed over the sessions E..R alone.
+
+    The caps never change an event:
+    * a holding log return above LOG_HOLD_CAP is OUT with or without the cap;
+    * a session with a log return above LOG_DAY_CAP makes sigma exceed VOL_MAX with or without
+      the cap. Every sigma window also holds a session before the effect starts
+      (T - 2 < VOL_WINDOW) whose log return is at most PRE_EFFECT_MAX (both checked here).
+      For n = 252 returns that include Q and q: sum (x - mean)^2 >= (Q - q)^2 / 2, so
+      sigma >= (Q - q) * sqrt(252 / 502). With q <= e^2.30 - 1 = 8.98 every cap above
+      log(1 + 8.98 + 3 / 0.7085) = 2.66 is valid; 50 leaves a wide margin.
+      PRE_EFFECT_MAX follows from the 53-bit uniform U behind each Laplace draw. numpy
+      draws again if U = 0; the smallest log argument is 2^-52 for U < 0.5 (U + U) and
+      2^-53 for U = 1 - 2^-53 (2.0 - U - U, where 2.0 - U rounds to 1). So
+      |Z| <= 53 log(2) / sqrt(2) = 25.98, hence at most 2.291 for the largest stock vol.
+    The sample list and SPY do not depend on the effect, so they come from the null market.
+    """
+    if t_len - 2 >= C.VOL_WINDOW:
+        raise ValueError("log-space sigma cap needs T - 2 < VOL_WINDOW")
+    mkt, sm = price_samples(shocks, buy, sell, t_len, rho, sim.NULL_PARAMS, kappa)
+    g, h = sim.log_steps(shocks, buy, sell, rho, params, kappa)
+    day = g + h
+    if not np.max(day[..., 1:sim.PRE + 1]) <= PRE_EFFECT_MAX:         # sessions -252..0
+        raise S.InvariantViolation("pre-effect log return above its bound")
+    e = sm.entry + sim.PRE
+    cols = e[:, None] + np.arange(C.HOLD_DAYS)[None, :]
+    steps = day[sm.dataset[:, None], sm.stock[:, None], cols]
+    steps[:, 0] = h[sm.dataset, sm.stock, e]                 # held from the open of E
+    path = np.cumsum(steps, axis=1)                          # log(V_t / o_E), t = E..R
+    peak = np.maximum.accumulate(np.maximum(path, 0.0), axis=1)     # o_E is the first peak
+    r_spy = mkt.spy_close[sm.dataset, cols[:, -1]] / mkt.spy_open[sm.dataset, e] - 1.0
+    sm.excess = np.expm1(np.minimum(path[:, -1], LOG_HOLD_CAP)) - r_spy
+    sm.mdd = np.max(-np.expm1(path - peak), axis=1)
+    sm.sigma = sim.sigma_of_returns(np.expm1(np.minimum(day[..., 1:], LOG_DAY_CAP)),
+                                    sm.session, sm.stock, sm.dataset)
+    return mkt, sm
+
+
 def pilot_d(g, v, n_chunks, params, size=100, kappa=sim.KAPPA, integrity: dict | None = None):
     """Pilot differences d_k. If any chunk contains an invalid price or sample outcome
     (integrity_counts), every d_k is returned as NaN (an explicit non-finite evaluation,
     handled by N1-N5) and the counts and first location are added to `integrity`."""
+    return _pilot(price_samples, g, v, n_chunks, params, size, kappa, integrity)
+
+
+def pilot_d_log(g, v, n_chunks, params, size=100, kappa=sim.KAPPA):
+    """pilot_d of the same draws through log_samples; used only by N2 (v3)."""
+    return _pilot(log_samples, g, v, n_chunks, params, size, kappa, None)
+
+
+def _pilot(outcomes, g, v, n_chunks, params, size, kappa, integrity):
     acc = {k: [0, 0, 0, 0] for k in C.QUESTIONS}
     invalid = False
     for c in range(n_chunks):
         rng, buy, sell, t_len, rho, n_lv = _chunk(g, v, c, size)
         shocks = sim.draw_shocks(rng, size, sim.PRE + n_lv)
-        mkt = sim.prices(shocks, buy, sell, rho, params, kappa)
-        sm = sim.build_samples(mkt, buy, sell, t_len)
+        mkt, sm = outcomes(shocks, buy, sell, t_len, rho, params, kappa)
         counts, first = integrity_counts(mkt, sm)
         if any(counts.values()):
             invalid = True
@@ -524,7 +586,7 @@ def pilot_d(g, v, n_chunks, params, size=100, kappa=sim.KAPPA, integrity: dict |
             a = acc[key]
             a[0] += int(ev[base & hi].sum()); a[1] += int((base & hi).sum())
             a[2] += int(ev[base & zero].sum()); a[3] += int((base & zero).sum())
-    if invalid:
+    if invalid or any(a[1] == 0 or a[3] == 0 for a in acc.values()):
         return {k: float("nan") for k in C.QUESTIONS}
     return {k: acc[k][0] / acc[k][1] - acc[k][2] / acc[k][3] for k in C.QUESTIONS}
 
@@ -551,27 +613,39 @@ N1 Newton: each of the following terminates Newton at the current point and is c
    residual_nonfinite (current residual), jacobian_nonfinite (a finite-difference column),
    lstsq_error (LinAlgError in least squares), step_nonfinite (non-finite step).
 N2 Newton line search: candidates with non-finite residuals are skipped; if the search
-   ends without improvement after skipping one, it is counted (v2, 2026-12-24) as
-   linesearch_outside_moment if every skipped candidate validly violates the registered
-   moment condition (moment_status VIOLATED), otherwise as linesearch_nonfinite. The
-   skipped candidates of that search are recorded with their status.
+   ends without improvement after skipping one, it is counted as
+   linesearch_outside_moment (v2, 2026-12-24) if every skipped candidate validly violates
+   the registered moment condition (moment_status VIOLATED);
+   linesearch_not_better (v3, 2026-12-25) if every other skipped candidate is NOT_BETTER;
+   linesearch_nonfinite otherwise.
+   NOT_BETTER exists only in the restart, where the event decides. A skipped candidate that
+   satisfies the moment condition is evaluated once more on the same draws from log returns
+   (log_samples). Its residual is recorded and only compared: not below the current one ->
+   NOT_BETTER, so the registered search would have rejected it as well; below -> BETTER and
+   no finite value -> OK, and both keep NUMERICAL_FAILURE. Newton never moves to such a
+   point: every accepted point, and so every solution, has valid price levels.
+   The skipped candidates of that search are recorded with their status.
 N3 Grid: a point with a non-finite objective is never selected and is counted.
 N4 Grid with no finite point -> NUMERICAL_FAILURE.
 N5 Final classification: a non-finite final residual or exact-null value ->
    NUMERICAL_FAILURE; a solution within tolerance -> FEASIBLE / MOMENT_VIOLATION as
    registered (numerical events recorded only); no solution and any deciding event in
    the grid or restart phase -> NUMERICAL_FAILURE; otherwise GRID_INFEASIBLE.
-   linesearch_outside_moment is the only event that does not decide (v2): its candidates
-   could never have been a feasible solution.
+   Two events do not decide: linesearch_outside_moment (v2, its candidates could never have
+   been a feasible solution) and linesearch_not_better (v3, the others are shown to be no
+   improvement).
    Events in the first Newton are recorded but do not decide the class: the registered
    grid fallback is the procedure that resolves a failed first Newton.
 """
 NEWTON_MAX_ITER = 12                 # §7.2-2 "최대 12회"
 NEWTON_EVENTS = ("residual_nonfinite", "jacobian_nonfinite", "lstsq_error", "step_nonfinite",
-                 "linesearch_nonfinite", "linesearch_outside_moment")
-NEWTON_DECIDING = tuple(e for e in NEWTON_EVENTS if e != "linesearch_outside_moment")
-NUMERICAL_RULES = "gateb-numerical-rules-N1-N5-v2"
+                 "linesearch_nonfinite", "linesearch_outside_moment", "linesearch_not_better")
+LINESEARCH_EVENTS = NEWTON_EVENTS[-3:]
+NOT_DECIDING = ("linesearch_outside_moment", "linesearch_not_better")
+NEWTON_DECIDING = tuple(e for e in NEWTON_EVENTS if e not in NOT_DECIDING)
+NUMERICAL_RULES = "gateb-numerical-rules-N1-N5-v3"
 MOMENT_OK, MOMENT_VIOLATED, MOMENT_UNDEFINED = "ok", "violated", "undefined"
+NOT_BETTER, BETTER = "not_better", "better"      # moment ok and compared through log returns
 LOG_LAM_CAP = 700.0                  # exp() stays finite; far above every lam_max
 
 
@@ -591,6 +665,15 @@ def moment_status(mu_b, mu_s, log_lam, rho: float, kappa: float = sim.KAPPA) -> 
         return MOMENT_UNDEFINED
 
 
+def linesearch_event(statuses: Sequence[str]) -> str:
+    """Name of the event of a line search that ended without improvement (N2)."""
+    if all(s == MOMENT_VIOLATED for s in statuses):
+        return "linesearch_outside_moment"
+    if all(s in (MOMENT_VIOLATED, NOT_BETTER) for s in statuses):
+        return "linesearch_not_better"
+    return "linesearch_nonfinite"
+
+
 @dataclass
 class Calib:
     sid: str
@@ -604,7 +687,8 @@ class Calib:
     chunks: tuple
     numerical: dict = field(default_factory=dict)   # counts of numerical events by phase
     integrity: dict = field(default_factory=dict)   # invalid pilot evaluations / samples
-    skipped: dict = field(default_factory=dict)     # phase -> [mu_b, mu_s, log_lam, status]
+    # phase -> [mu_b, mu_s, log_lam, status], plus the residual if NOT_BETTER or BETTER
+    skipped: dict = field(default_factory=dict)
 
 
 def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
@@ -648,6 +732,16 @@ def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
     num["grid_nonfinite"] = 0
     skipped: dict = {"newton": [], "restart": []}      # of the line search that ended Newton
 
+    def compare_from_log_returns(skip, cands, current):
+        """N2 (v3): label the skipped candidates that satisfy the moment condition by their
+        residual on the same draws. A label only; Newton stays where it is."""
+        for i, c in enumerate(skip):
+            if c[3] == MOMENT_OK and i in cands:
+                dl = pilot_d_log(g, 0, nn, cands[i], size, kappa)
+                if all(math.isfinite(dl[q]) for q in C.QUESTIONS):
+                    m = max(abs(dl[q] - tgt[q]) for q in rows)
+                    c[3:] = [NOT_BETTER if m >= current else BETTER, m]
+
     def newton(p0, phase):
         """Registered Newton (§7.2-2). Numerical rule (v6.9 implementation note N1/N2):
         a non-finite finite-difference column, a failed or non-finite least-squares
@@ -680,6 +774,7 @@ def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
                 num[f"{phase}_step_nonfinite"] += 1
                 break
             skip: list = []
+            cands: dict = {}                       # index in skip -> simulated candidate
             for k in range(6):
                 damp = 0.5 ** k
                 x = {n: _getp(p, n) for n in ("mu_b", "mu_s", "log_lam_s")}
@@ -699,14 +794,16 @@ def calibrate(sid: str, g: int, *, newton_windows: int = sim.CALIB_MIN_WINDOWS,
                 # improving point cannot be accepted and is not silently dropped either
                 if not np.all(np.isfinite(rn)) or (better and cand.lam_s == 0.0):
                     skip.append(loc + [moment_status(*loc, rho, kappa)])
+                    cands[len(skip) - 1] = cand
                     continue
                 if better:
                     p, r, dd = cand, rn, dn
                     break
             else:
                 if skip:
-                    outside = all(c[3] == MOMENT_VIOLATED for c in skip)
-                    num[f"{phase}_linesearch_" + ("outside_moment" if outside else "nonfinite")] += 1
+                    if phase == "restart":                     # v3: only where it decides
+                        compare_from_log_returns(skip, cands, float(np.max(np.abs(r))))
+                    num[f"{phase}_{linesearch_event([c[3] for c in skip])}"] += 1
                     skipped[phase] = skip
                 break
         return p, r, dd, it

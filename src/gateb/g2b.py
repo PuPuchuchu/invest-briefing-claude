@@ -199,7 +199,8 @@ def run_calibration_task(s: int, g: int, *, newton_windows: int = sim.CALIB_MIN_
            "newton_iters": int(cal.newton_iters), "restarted": bool(cal.restarted),
            "chunks": [int(x) for x in cal.chunks],
            "numerical": {k: int(cal.numerical.get(k, 0)) for k in NUMERICAL_KEYS},
-           "skipped": {ph: [[_fin(v) for v in c[:3]] + [c[3]] for c in cal.skipped.get(ph, [])]
+           "skipped": {ph: [[_fin(v) for v in c[:3]] + [c[3]] + [_fin(v) for v in c[4:]]
+                            for c in cal.skipped.get(ph, [])]
                        for ph in ("newton", "restart")},
            "numerical_rules": M.NUMERICAL_RULES,
            "sample_integrity": _integrity_record(cal.integrity),
@@ -300,20 +301,51 @@ def _check_cal_structure(rec: dict, sc, g: int, nm: dict) -> None:
 
 def _check_skipped(rec: dict, g: int, nm: dict) -> None:
     """Skipped line-search candidates: present exactly when a line search ended Newton, and
-    every moment status and the event name recomputed here, not trusted from the record."""
-    sk = rec.get("skipped")
+    every status and the event name recomputed here, not trusted from the record. A
+    candidate compared through log returns (rule v3) carries its residual, which is
+    compared again with the residual the restart ended on."""
+    sk, res = rec.get("skipped"), rec.get("residual_max")
     _need(isinstance(sk, dict) and set(sk) == {"newton", "restart"}, "MALFORMED", "skipped")
+    num = lambda v: isinstance(v, float) and math.isfinite(v)               # noqa: E731
     for ph, rows in sk.items():
         _need(isinstance(rows, list) and len(rows) <= 6 and all(
-            isinstance(c, list) and len(c) == 4
-            and all(v is None or (isinstance(v, float) and math.isfinite(v)) for v in c[:3])
+            isinstance(c, list) and len(c) in (4, 5) and all(v is None or num(v) for v in c[:3])
+            and (len(c) == 5) == (c[3] in (M.NOT_BETTER, M.BETTER)) and all(map(num, c[4:]))
             for c in rows), "MALFORMED", "skipped candidates")
         st = [M.moment_status(*c[:3], sim.COMBOS[g][1], sim.KAPPA) for c in rows]
-        _need(st == [c[3] for c in rows], "CLASS_INCONSISTENT", f"{ph}: moment status")
-        outside = bool(st) and all(x == M.MOMENT_VIOLATED for x in st)
-        _need(nm[f"{ph}_linesearch_outside_moment"] == int(outside)
-              and nm[f"{ph}_linesearch_nonfinite"] == int(bool(st) and not outside),
+        for i, c in enumerate(rows):
+            if len(c) == 5:
+                _need(ph == "restart" and st[i] == M.MOMENT_OK and num(res),
+                      "CLASS_INCONSISTENT", f"{ph}: comparison from log returns")
+                st[i] = M.NOT_BETTER if c[4] >= res else M.BETTER
+        _need(st == [c[3] for c in rows], "CLASS_INCONSISTENT", f"{ph}: candidate status")
+        event = M.linesearch_event(st) if st else None
+        _need(all(nm[f"{ph}_{e}"] == int(e == event) for e in M.LINESEARCH_EVENTS),
               "CLASS_INCONSISTENT", f"{ph}: line-search event vs skipped candidates")
+
+
+def reverify_not_better(rec: dict, sc, g: int, newton_windows: int) -> None:
+    """Rule v3 turns a stop into an exclusion, so the merge does not rely on the recorded
+    residuals: the point the restart ended on (price levels) and every not_better candidate
+    (log returns) are simulated again on the registered draws. Equality is exact: d_k are
+    ratios of event counts and all hosts must decide events alike (probe_event)."""
+    cands = [c for c in rec["skipped"]["restart"] if c[3] == M.NOT_BETTER]
+    if not cands:
+        return
+    n = M.chunk_count(g, 0, newton_windows)
+    _need(rec["chunks"][0] == n, "NOT_BETTER_REVERIFY", "chunk count")
+    e, _nx, nc, _free = M.question_sets(sc.targets)
+    tgt = dict(zip(C.QUESTIONS, sc.targets))
+
+    def residual(f, *p):
+        d = f(g, 0, n, sim.EffectParams(*p))
+        return max(abs(d[q] - tgt[q]) for q in e + nc)
+    p = rec["params"]
+    _need(residual(M.pilot_d, p["mu_b"], p["mu_s"], p["lam_s"]) == rec["residual_max"],
+          "NOT_BETTER_REVERIFY", "residual of the end point")
+    for c in cands:
+        _need(residual(M.pilot_d_log, c[0], c[1], math.exp(c[2])) == c[4],
+              "NOT_BETTER_REVERIFY", "residual of a candidate")
 
 
 def _check_cal_flow(rec: dict, sc, nm: dict) -> None:
@@ -405,6 +437,7 @@ def merge_calibration(records: Iterable[dict], *, expected_stat_sha: str,
             "GRID_INFEASIBLE": (not within) and rec.get("restarted") is True and fallback_num == 0,
         }[cls]
         _need(consistent, "CLASS_INCONSISTENT", f"{s},{g} {cls}")
+        reverify_not_better(rec, sc, g, newton_windows)
     missing = [c for c in candidate_cells() if c not in seen]
     _need(not missing, "MISSING_CELL", f"{len(missing)} cells, first {missing[:3]}")
     envs = [seen[c]["env"] for c in candidate_cells()]
@@ -424,6 +457,9 @@ def merge_calibration(records: Iterable[dict], *, expected_stat_sha: str,
         # cells that are GRID_INFEASIBLE although a restart line search overflowed (rule v2)
         "outside_moment_cells": [list(c) for c in candidate_cells()
                                  if seen[c]["numerical"]["restart_linesearch_outside_moment"]],
+        # the same with candidates shown to be no improvement from log returns (rule v3)
+        "not_better_cells": [list(c) for c in candidate_cells()
+                             if seen[c]["numerical"]["restart_linesearch_not_better"]],
         # hosts may differ (report only); cell_hosts: per cell [host index, run_attempt]
         "hosts": [dict(h, cells=n) for h, n in zip(hosts, _distribution(hosts, envs))],
         "host_mix": host_mix(hosts),
@@ -515,7 +551,7 @@ def compare_calibrations(a: dict, b: dict) -> dict:
         elif x["skipped"] != y["skipped"]:           # same number and statuses in both phases
             pq = [(p, q) for ph in x["skipped"]
                   for r, t in zip(x["skipped"][ph], y["skipped"][ph], strict=True)
-                  for p, q in zip(r[:3], t[:3], strict=True) if p != q]
+                  for p, q in zip(r[:3] + r[4:], t[:3] + t[4:], strict=True) if p != q]
             # a coordinate is a finite float or null: run_calibration_task stores NaN/Inf as
             # null, the merge rejects any other value, and a file holding NaN/Inf fails the
             # checksum step of verify_calibration
