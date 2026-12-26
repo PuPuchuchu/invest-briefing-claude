@@ -18,6 +18,8 @@ on:
       - "tests/test_gateb_*.py"
       - "scripts/run_gateb_calibration.py"
       - "scripts/run_gateb_g2b.py"
+      - "scripts/run_gateb_probe.py"
+      - "src/price_providers/massive_dividends.py"
       - ".github/workflows/gateb-g2b.yml"
       - ".github/workflows/gateb-calibration.yml"
   workflow_dispatch:
@@ -68,7 +70,8 @@ jobs:
           pytest -q tests/test_gateb_rng_constants.py tests/test_gateb_signals.py \
             tests/test_gateb_stats.py tests/test_gateb_outcomes_core.py \
             tests/test_gateb_redact.py tests/test_gateb_sim.py \
-            tests/test_gateb_v69.py tests/test_gateb_sim69.py tests/test_gateb_g2b.py
+            tests/test_gateb_v69.py tests/test_gateb_sim69.py tests/test_gateb_g2b.py \
+            tests/test_gateb_probe.py
 
   gateb-cell:
     if: github.event_name == 'workflow_dispatch'
