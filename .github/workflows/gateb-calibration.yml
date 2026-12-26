@@ -19,6 +19,8 @@ on:
       - "scripts/run_gateb_calibration.py"
       - "scripts/run_gateb_g2b.py"
       - "scripts/run_gateb_probe.py"
+      - "scripts/run_gateb_measure.py"
+      - "data/reference/gateb/**"
       - "src/price_providers/massive_dividends.py"
       - ".github/workflows/gateb-g2b.yml"
       - ".github/workflows/gateb-calibration.yml"
@@ -71,7 +73,7 @@ jobs:
             tests/test_gateb_stats.py tests/test_gateb_outcomes_core.py \
             tests/test_gateb_redact.py tests/test_gateb_sim.py \
             tests/test_gateb_v69.py tests/test_gateb_sim69.py tests/test_gateb_g2b.py \
-            tests/test_gateb_probe.py
+            tests/test_gateb_probe.py tests/test_gateb_outcomes.py
 
   gateb-cell:
     if: github.event_name == 'workflow_dispatch'
